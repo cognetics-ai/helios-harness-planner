@@ -1,0 +1,158 @@
+import os
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from pathlib import Path
+
+import pytest
+from google.adk.apps.app import App
+from google.adk.cli.utils.agent_loader import AgentLoader
+
+from helios import app as app_module
+from helios.app import build_app
+from helios.cli import main
+from helios.config import HarnessConfig
+from helios.orchestrator import Orchestrator
+from helios.service import HarnessEvent, HarnessService
+from tests.e2e.test_success import _finish, _milestone, _pass, _plan
+from tests.support.harness import Harness
+from tests.support.scripted_llm import call, text
+
+
+@pytest.fixture(autouse=True)
+def clear_helios_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in os.environ:
+        if name.upper().startswith("HELIOS_"):
+            monkeypatch.delenv(name)
+
+
+@pytest.fixture
+def cli_options(tmp_path: Path) -> list[str]:
+    return [
+        "--tools",
+        "apps.helios_app.tools:demo_registry",
+        "--session",
+        "demo",
+        "--db",
+        f"sqlite+aiosqlite:///{tmp_path / 'helios.db'}",
+    ]
+
+
+def test_build_app_wires_everything() -> None:
+    from apps.helios_app.tools import demo_registry
+
+    registry = demo_registry()
+    config = HarnessConfig(max_iterations=7)
+    router = Harness().route
+
+    app = build_app(registry=registry, router=router, config=config)
+
+    assert isinstance(app, App)
+    assert app.name == "helios_app"
+    assert isinstance(app.root_agent, Orchestrator)
+    assert app.root_agent.registry is registry
+    assert app.root_agent.config is config
+    assert app.root_agent.router is router
+
+
+def test_cli_run_and_resume(
+    cli_options: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    milestone = _milestone("m1")
+    milestone.expected_artifacts = ["report.txt"]
+    artifact_text = "Report text persisted as a file artifact."
+    initial = Harness(
+        planner=[_plan(milestone)],
+        workers={
+            "m1": [
+                call(("write_artifact", {"name": "report.txt", "content": artifact_text})),
+                call(("finish_task", {"summary": "Report ready", "artifacts": ["report.txt"]})),
+            ]
+        },
+        verifier=[_pass()],
+    )
+    original_start = HarnessService.start
+
+    async def interrupt_after_settle(
+        service: HarnessService, *, user_id: str, session_id: str, goal: str
+    ) -> AsyncGenerator[HarnessEvent, None]:
+        async with aclosing(
+            original_start(service, user_id=user_id, session_id=session_id, goal=goal)
+        ) as events:
+            async for event in events:
+                yield event
+                if event.type == "run_settled":
+                    return
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(HarnessService, "start", interrupt_after_settle)
+        interrupted.setattr(app_module, "default_router", lambda config: initial.route)
+        assert main(["run", "Prepare the report", *cli_options]) == 1
+    progress = capsys.readouterr().out
+    assert progress.index("plan_committed") < progress.index("milestone_started")
+    assert "run_settled" in progress
+    assert "run_finished" not in progress
+
+    resumed = Harness(synthesizer=[text("Here is the finished report.")])
+    monkeypatch.setattr(app_module, "default_router", lambda config: resumed.route)
+    assert main(["resume", *cli_options]) == 0
+    assert resumed.routes == [("synthesizer", 1)]
+    assert artifact_text in resumed.synthesizer.seen_text()
+    output = capsys.readouterr().out
+    assert output.index("run_finished") < output.index("Here is the finished report.")
+
+    direct = Harness(planner=[_plan(direct_answer="The answer is 42.")])
+    monkeypatch.setattr(app_module, "default_router", lambda config: direct.route)
+    assert main(["run", "What is the answer?", *cli_options]) == 0
+    output = capsys.readouterr().out
+    assert output.index("run_started") < output.index("The answer is 42.")
+
+    failed = Harness(planner=[text("invalid plan")])
+    monkeypatch.setenv("HELIOS_MAX_REPAIRS", "0")
+    monkeypatch.setattr(app_module, "default_router", lambda config: failed.route)
+    assert main(["run", "Try again", *cli_options]) == 1
+    assert "Run failed:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("reply", "approved"), [("y", True), ("Y", False), ("", False)])
+def test_cli_prompts_for_approval(
+    cli_options: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    reply: str,
+    approved: bool,
+) -> None:
+    from apps.helios_app import tools
+
+    sent: dict[str, str] = {}
+    monkeypatch.setattr(tools, "_SENT", sent)
+    args = {"to": "local-reviewers", "body": "Draft summary"}
+    harness = Harness(
+        planner=[_plan(_milestone("m1", tool="send_message"))],
+        workers={"m1": [call(("send_message", args)), _finish("Decision recorded")]},
+        verifier=[_pass()],
+        synthesizer=[text("The run is complete.")],
+    )
+    monkeypatch.setattr(app_module, "default_router", lambda config: harness.route)
+
+    def answer(prompt: str) -> str:
+        output = capsys.readouterr().out
+        assert "send_message" in output
+        assert '"to": "local-reviewers"' in output
+        assert '"body": "Draft summary"' in output
+        assert not sent
+        return reply
+
+    monkeypatch.setattr("builtins.input", answer)
+
+    assert main(["run", "Request a demo message", *cli_options]) == 0
+    assert list(sent.values()) == (["local-reviewers: Draft summary"] if approved else [])
+
+
+def test_adk_loader_finds_the_app() -> None:
+    apps = Path(__file__).resolve().parents[2] / "apps"
+
+    app = AgentLoader(str(apps)).load_agent("helios_app")
+
+    assert isinstance(app, App)
+    assert app.name == "helios_app"
+    assert isinstance(app.root_agent, Orchestrator)
