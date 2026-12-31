@@ -1,0 +1,144 @@
+"""Worker exits and access to the artifacts available during an attempt."""
+
+from collections.abc import Awaitable, Callable, Mapping
+
+from google.adk.tools.tool_context import ToolContext
+
+from helios.artifacts import ArtifactStore
+from helios.contracts import ArtifactRef, MilestoneSpec, OutcomeStatus, WorkerOutcome
+from helios.guard import AttemptGuard
+
+_ToolResult = dict[str, object]
+_ControlTool = Callable[..., Awaitable[_ToolResult]]
+
+
+def control_tools(
+    spec: MilestoneSpec,
+    guard: AttemptGuard,
+    store: ArtifactStore,
+    scope: str,
+    inputs: Mapping[str, ArtifactRef],
+) -> list[_ControlTool]:
+    expected = set(spec.expected_artifacts)
+    written: dict[str, ArtifactRef] = {}
+    summary_limit = guard._config.max_summary_chars
+    page_chars = guard._config.max_observation_chars
+
+    def artifact_denial() -> _ToolResult | None:
+        if guard.outcome is not None:
+            return {"status": "denied", "error": "attempt has ended"}
+        if guard.closing:
+            return {
+                "status": "denied",
+                "error": "artifact tools are unavailable on the closing turn",
+            }
+        return None
+
+    async def finish_task(
+        summary: str, artifacts: list[str], tool_context: ToolContext
+    ) -> _ToolResult:
+        """Finish the milestone successfully. Call this tool alone after writing the deliverables.
+
+        Args:
+            summary: A brief account of the work completed and its result.
+            artifacts: Names of written deliverables, including every expected artifact.
+        """
+        errors: list[str] = []
+        if guard.outcome is not None:
+            errors.append("attempt has ended")
+        if guard.calls_in_turn > 1:
+            errors.append("finish_task must be the only tool call in its turn")
+        if not summary.strip():
+            errors.append("summary must not be blank")
+        if len(summary) > summary_limit:
+            errors.append(f"summary exceeds the limit of {summary_limit} characters")
+        selected = dict.fromkeys(artifacts)
+        for name in selected:
+            if name not in written:
+                errors.append(f"artifact {name!r} has not been written")
+        for name in spec.expected_artifacts:
+            if name not in selected:
+                errors.append(f"missing expected artifact {name!r}")
+        if errors:
+            return {"status": "rejected", "errors": errors}
+
+        guard.finish(
+            WorkerOutcome(
+                status=OutcomeStatus.FINISHED,
+                summary=summary,
+                artifacts=[written[name] for name in selected],
+                tainted=guard.tainted,
+            )
+        )
+        tool_context.actions.skip_summarization = True
+        return {"status": "accepted"}
+
+    async def report_blocked(reason: str, tool_context: ToolContext) -> _ToolResult:
+        """End the attempt when the milestone cannot be completed as written.
+
+        Args:
+            reason: The specific obstacle that prevents completion.
+        """
+        if guard.outcome is not None:
+            return {"status": "rejected", "errors": ["attempt has ended"]}
+
+        guard.finish(
+            WorkerOutcome(status=OutcomeStatus.BLOCKED, detail=reason, tainted=guard.tainted)
+        )
+        tool_context.actions.skip_summarization = True
+        return {"status": "accepted"}
+
+    async def write_artifact(name: str, content: str) -> _ToolResult:
+        """Save a text deliverable under one of this milestone's expected artifact names.
+
+        Args:
+            name: The exact expected artifact name.
+            content: The complete text of the artifact.
+        """
+        denied = artifact_denial()
+        if denied is not None:
+            return denied
+        if name not in expected:
+            return {"status": "error", "error": f"artifact {name!r} is not an expected deliverable"}
+
+        ref = await store.put(scope, name, content)
+        previous = written.get(name)
+        if previous is None or ref.version > previous.version:
+            written[name] = ref
+        return {"status": "ok", "name": name}
+
+    async def read_artifact(name: str, offset: int) -> _ToolResult:
+        """Read a page from a written deliverable, ancestor input, or spilled observation.
+
+        Args:
+            name: A deliverable name, ancestor-qualified input name, or observation name. Use
+                obs/<name> to select a spilled observation when its name matches a deliverable.
+            offset: The starting character offset. Start at zero, then use the returned next_offset.
+        """
+        denied = artifact_denial()
+        if denied is not None:
+            return denied
+        if offset < 0:
+            return {"status": "error", "error": "offset must be non-negative"}
+        if name.startswith("obs/"):
+            ref = guard.artifacts.get(name.removeprefix("obs/"))
+        else:
+            ref = written.get(name) or inputs.get(name) or guard.artifacts.get(name)
+        if ref is None:
+            return {"status": "error", "error": f"unknown artifact {name!r}"}
+
+        try:
+            content = await store.get(ref)
+        except (FileNotFoundError, ValueError):
+            return {"status": "error", "error": f"artifact {name!r} is missing or unreadable"}
+
+        end = offset + page_chars
+        return {
+            "status": "ok",
+            "content": content[offset:end],
+            "offset": offset,
+            "total_chars": len(content),
+            "next_offset": end if end < len(content) else None,
+        }
+
+    return [finish_task, report_blocked, write_artifact, read_artifact]

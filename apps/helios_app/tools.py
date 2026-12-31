@@ -6,7 +6,8 @@ import ast
 import operator
 from collections.abc import Callable
 
-from helios.tools.registry import Effect, ToolRegistry, ToolSpec, idempotency_key
+from helios.tools.execution import idempotency_key
+from helios.tools.registry import Effect, ToolRegistry, ToolSpec
 
 _FACTS = {
     "helios": "Helios splits planning from execution and verifies each milestone.",

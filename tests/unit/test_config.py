@@ -1,0 +1,90 @@
+import os
+
+import pytest
+from pydantic import ValidationError
+
+from helios.config import HarnessConfig
+
+
+@pytest.fixture(autouse=True)
+def clear_helios_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in os.environ:
+        if name.upper().startswith("HELIOS_"):
+            monkeypatch.delenv(name)
+
+
+def test_defaults_match_spec() -> None:
+    assert HarnessConfig().model_dump() == {
+        "planner_model": "openai/gpt-6.2-sol",
+        "verifier_model": "openai/gpt-6.2-sol",
+        "synthesizer_model": "openai/gpt-6.2-sol",
+        "worker_models": ("openai/gpt-6-luna", "openai/gpt-6.2-sol"),
+        "max_iterations": 5,
+        "max_tool_calls": 5,
+        "max_identical_calls": 2,
+        "max_attempts": 2,
+        "max_replans": 2,
+        "max_repairs": 2,
+        "max_milestones": 12,
+        "max_parallel": 3,
+        "max_run_tokens": 400000,
+        "max_run_seconds": 900,
+        "milestone_timeout_s": 180,
+        "tool_timeout_s": 30,
+        "model_timeout_s": 60,
+        "model_retries": 2,
+        "max_observation_chars": 8000,
+        "max_summary_chars": 2000,
+        "max_history": 5,
+    }
+
+
+def test_environment_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HELIOS_MAX_ITERATIONS", "7")
+    monkeypatch.setenv("HELIOS_WORKER_MODELS", '["first-worker", "second-worker"]')
+
+    config = HarnessConfig()
+
+    assert config.max_iterations == 7
+    assert config.worker_models == ("first-worker", "second-worker")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("worker_models", ()),
+        ("max_iterations", 0),
+        ("max_iterations", 26),
+        ("max_tool_calls", 0),
+        ("max_tool_calls", 51),
+        ("max_identical_calls", 0),
+        ("max_attempts", 0),
+        ("max_replans", -1),
+        ("max_repairs", -1),
+        ("max_milestones", 0),
+        ("max_parallel", 0),
+        ("max_run_tokens", 0),
+        ("max_run_seconds", 0),
+        ("milestone_timeout_s", 0),
+        ("tool_timeout_s", 0),
+        ("model_timeout_s", 0),
+        ("model_retries", -1),
+        ("max_observation_chars", 199),
+        ("max_summary_chars", 99),
+        ("max_history", -1),
+    ],
+)
+def test_bounds_are_enforced(field: str, value: int | tuple[str, ...]) -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        HarnessConfig.model_validate({field: value})
+
+    assert exc_info.value.errors()[0]["loc"] == (field,)
+
+
+def test_config_is_frozen() -> None:
+    config = HarnessConfig()
+
+    with pytest.raises(ValidationError) as exc_info:
+        config.max_iterations = 7
+
+    assert exc_info.value.errors()[0]["type"] == "frozen_instance"
