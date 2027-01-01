@@ -147,6 +147,8 @@ def approval_request(run: RunState, config: HarnessConfig, *, now: float) -> Pen
                     "title": item.spec.title,
                     "objective": item.spec.objective,
                     "allowed_tools": item.spec.allowed_tools,
+                    "profile": item.spec.profile,
+                    "skills": item.spec.skills,
                 }
                 for mid, item in run.milestones.items()
                 if item.status != MilestoneStatus.PASSED

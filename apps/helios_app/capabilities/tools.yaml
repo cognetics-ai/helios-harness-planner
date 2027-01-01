@@ -1,0 +1,9 @@
+# Notes on tools that are registered in Python. Effects and limits stay in the code.
+lookup:
+  when_not_to_use: the question is about anything but the built-in topics
+  examples:
+    - args: {topic: helios}
+  latency_hint: fast
+calculate:
+  when_not_to_use: a figure can be copied from the brief
+  latency_hint: fast

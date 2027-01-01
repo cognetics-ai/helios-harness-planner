@@ -6,9 +6,12 @@ from functools import wraps
 from google.adk.tools.tool_context import ToolContext
 
 from helios.artifacts import ArtifactStore
-from helios.contracts import ArtifactRef, MilestoneSpec, OutcomeStatus, WorkerOutcome
+from helios.contracts import ArtifactRef, Decision, MilestoneSpec, OutcomeStatus, WorkerOutcome
 from helios.errors import RecoverableFault
 from helios.guard import AttemptGuard
+
+_DECISION_CHARS = 500
+_MAX_DECISIONS = 10
 
 _ToolResult = dict[str, object]
 _ControlTool = Callable[..., Awaitable[_ToolResult]]
@@ -45,6 +48,8 @@ def control_tools(
     inputs: Mapping[str, ArtifactRef],
     *,
     may_ask: bool = False,
+    may_decide: bool = False,
+    resources: Mapping[str, Callable[[], str]] | None = None,
 ) -> list[_ControlTool]:
     expected = set(spec.expected_artifacts)
     written: dict[str, ArtifactRef] = {}
@@ -144,6 +149,32 @@ def control_tools(
         tool_context.actions.skip_summarization = True
         return {"status": "accepted"}
 
+    @_typed(key=str, value=str, rationale=str)
+    async def record_decision(key: str, value: str, rationale: str) -> _ToolResult:
+        """Record a choice that other milestones must follow, such as a name, format or unit.
+
+        Args:
+            key: A short name for what was decided, for example "report_format".
+            value: The choice.
+            rationale: Why, in one sentence.
+        """
+        key = key.strip().lower()
+        errors = []
+        if guard.outcome is not None:
+            errors.append("attempt has ended")
+        if not key or not value.strip():
+            errors.append("key and value must not be blank")
+        if max(len(key), len(value), len(rationale)) > _DECISION_CHARS:
+            errors.append(f"key, value and rationale are limited to {_DECISION_CHARS} characters")
+        if key not in guard.decisions and len(guard.decisions) >= _MAX_DECISIONS:
+            errors.append(f"an attempt may record {_MAX_DECISIONS} decisions")
+        if errors:
+            return {"status": "rejected", "errors": errors}
+        guard.decisions[key] = Decision(
+            key=key, value=value.strip(), rationale=rationale, milestone_id=spec.id
+        )
+        return {"status": "recorded"}
+
     @_typed(name=str, content=str)
     async def write_artifact(name: str, content: str) -> _ToolResult:
         """Save a text deliverable under one of this milestone's expected artifact names.
@@ -170,10 +201,10 @@ def control_tools(
 
     @_typed(name=str, offset=int)
     async def read_artifact(name: str, offset: int) -> _ToolResult:
-        """Read a page from a written deliverable, ancestor input, or spilled observation.
+        """Read a page from a written deliverable, input, skill resource or spilled observation.
 
         Args:
-            name: A deliverable name, ancestor-qualified input name, or observation name. Use
+            name: A deliverable, input, skill resource or observation name. Use
                 obs/<name> to select a spilled observation when its name matches a deliverable.
             offset: The starting character offset. Start at zero, then use the returned next_offset.
         """
@@ -182,17 +213,24 @@ def control_tools(
             return denied
         if offset < 0:
             return {"status": "error", "error": "offset must be non-negative"}
-        if name.startswith("obs/"):
+        ref: ArtifactRef | None = None
+        content: str | None = None
+        if resources and name in resources:
+            try:
+                content = resources[name]()
+            except (OSError, ValueError):
+                return {"status": "error", "error": f"resource {name!r} is unreadable"}
+        elif name.startswith("obs/"):
             ref = guard.artifacts.get(name.removeprefix("obs/"))
         else:
             ref = written.get(name) or inputs.get(name) or guard.artifacts.get(name)
-        if ref is None:
-            return {"status": "error", "error": f"unknown artifact {name!r}"}
-
-        try:
-            content = await store.get(ref)
-        except (FileNotFoundError, ValueError, RecoverableFault):
-            return {"status": "error", "error": f"artifact {name!r} is missing or unreadable"}
+        if content is None:
+            if ref is None:
+                return {"status": "error", "error": f"unknown artifact {name!r}"}
+            try:
+                content = await store.get(ref)
+            except (FileNotFoundError, ValueError, RecoverableFault):
+                return {"status": "error", "error": f"artifact {name!r} is missing or unreadable"}
 
         end = offset + page_chars
         return {
@@ -204,4 +242,8 @@ def control_tools(
         }
 
     tools: list[_ControlTool] = [finish_task, report_blocked, write_artifact, read_artifact]
-    return [*tools, ask_user] if may_ask else tools
+    if may_ask:
+        tools.append(ask_user)
+    if may_decide:
+        tools.append(record_decision)
+    return tools

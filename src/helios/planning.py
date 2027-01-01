@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections.abc import Container, Iterable, Mapping
+from collections.abc import Collection, Container, Iterable, Mapping
 from graphlib import CycleError, TopologicalSorter
 from typing import NoReturn
 
@@ -74,7 +74,11 @@ def validate_plan(
     passed: Iterable[str] = (),
     retired: Iterable[str] = (),
     may_ask: bool = False,
+    profiles: Container[str] = (),
+    skills: Mapping[str, Collection[str]] | None = None,
 ) -> None:
+    """Raise ``PlanInvalid`` with every problem. ``skills`` maps a skill to its tools."""
+    skills = skills or {}
     errors: list[str] = []
     passed_ids = set(passed)
     retired_ids = set(retired)
@@ -122,6 +126,18 @@ def validate_plan(
         for tool in milestone.allowed_tools:
             if tool not in tools:
                 errors.append(f"milestone {mid!r} has unknown tool {tool!r}")
+        if milestone.profile is not None and milestone.profile not in profiles:
+            errors.append(f"milestone {mid!r} has unknown profile {milestone.profile!r}")
+        for skill in milestone.skills:
+            if skill not in skills:
+                errors.append(f"milestone {mid!r} has unknown skill {skill!r}")
+                continue
+            missing = [tool for tool in skills[skill] if tool not in milestone.allowed_tools]
+            if missing:
+                errors.append(
+                    f"milestone {mid!r} uses skill {skill!r}, so allowed_tools must include "
+                    f"{', '.join(missing)}"
+                )
         for artifact in milestone.expected_artifacts:
             if not _ARTIFACT_NAME.fullmatch(artifact):
                 errors.append(f"milestone {mid!r} has invalid artifact name {artifact!r}")

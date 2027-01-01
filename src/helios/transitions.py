@@ -4,6 +4,7 @@ from helios.contracts import (
     ApprovalRecord,
     ArtifactRef,
     Clarification,
+    Decision,
     GateDecision,
     MilestoneState,
     MilestoneStatus,
@@ -89,6 +90,12 @@ def start_attempt(run: RunState, milestone_id: str) -> RunState:
     return updated
 
 
+def conflicts(run: RunState, decisions: list[Decision]) -> list[Decision]:
+    """Return the standing decisions that the given ones contradict."""
+    proposed = {item.key: item.value for item in decisions}
+    return [item for item in run.decisions if proposed.get(item.key, item.value) != item.value]
+
+
 def apply_result(
     run: RunState,
     milestone_id: str,
@@ -116,6 +123,10 @@ def apply_result(
             milestone.feedback = ""
             milestone.carryover.clear()
             milestone.carried_artifacts.clear()
+            known = {item.key for item in updated.decisions}
+            updated.decisions.extend(
+                item.model_copy(deep=True) for item in outcome.decisions if item.key not in known
+            )
         else:
             milestone.status = retry_status
             milestone.feedback = gate.feedback

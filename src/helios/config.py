@@ -81,6 +81,11 @@ class HarnessConfig(BaseSettings):
     confirm_high_risk_plans: bool = True
     estimated_tokens_per_call: int = Field(default=3000, ge=1)
 
+    capabilities_dir: str | None = None
+    # How many tools, skills and profiles of each kind the planner sees.
+    capability_top_k: int = Field(default=20, ge=1)
+    parallel_policy: Literal["independent_reads_only", "always"] = "independent_reads_only"
+
     audit_path: str | None = None
     log_json: bool = False
 

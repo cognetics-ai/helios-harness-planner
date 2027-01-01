@@ -15,6 +15,7 @@ from google.genai import types
 from pydantic import PrivateAttr
 
 from helios.approvals import ApprovalPolicy, DevelopmentPolicy
+from helios.capabilities.catalog import Capabilities
 from helios.config import HarnessConfig
 from helios.contracts import IntakeDecision, PlanCritique
 from helios.models import Role
@@ -93,6 +94,7 @@ class Harness:
         config: HarnessConfig | None = None,
         session_id: str = "session",
         policy: ApprovalPolicy | None = None,
+        capabilities: Capabilities | None = None,
     ) -> None:
         self.planner = ScriptedLlm(*planner)
         self.verifier = ScriptedLlm(*verifier)
@@ -113,7 +115,8 @@ class Harness:
         self.agent = Orchestrator(
             name="helios",
             config=config if config is not None else HarnessConfig(),
-            registry=registry if registry is not None else ToolRegistry(),
+            registry=capabilities.tools if capabilities else registry or ToolRegistry(),
+            capabilities=capabilities,
             router=self.route,
             # One approver unless a test is about the policy itself.
             policy=policy if policy is not None else DevelopmentPolicy(),

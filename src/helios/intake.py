@@ -88,7 +88,13 @@ async def answer_directly(
     return result.text, result.tokens
 
 
-def single_milestone(run: RunState, tools: Sequence[str]) -> PlanDraft:
+def single_milestone(
+    run: RunState,
+    tools: Sequence[str],
+    *,
+    profile: str | None = None,
+    skills: Sequence[str] = (),
+) -> PlanDraft:
     """Plan for one worker without asking a planner. The gate still has to pass it."""
     answers = "".join(f"\n{item.question}\n{item.answer}" for item in run.clarifications)
     return PlanDraft(
@@ -101,6 +107,8 @@ def single_milestone(run: RunState, tools: Sequence[str]) -> PlanDraft:
                 objective=run.goal + answers,
                 depends_on=[],
                 allowed_tools=list(tools),
+                profile=profile,
+                skills=list(skills),
                 expected_artifacts=[],
                 acceptance_criteria=[
                     Criterion(

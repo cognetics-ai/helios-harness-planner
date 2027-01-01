@@ -9,7 +9,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
 from helios.config import HarnessConfig
-from helios.contracts import ArtifactRef, OutcomeStatus, ToolCallRecord, WorkerOutcome
+from helios.contracts import ArtifactRef, Decision, OutcomeStatus, ToolCallRecord, WorkerOutcome
 
 _EXIT_TOOLS = frozenset({"finish_task", "report_blocked"})
 _CLOSING_NOTICE = "Budget used. Call finish_task or report_blocked now."
@@ -29,6 +29,7 @@ class AttemptGuard:
         self.tainted = tainted
         self.ledger: list[ToolCallRecord] = []
         self.artifacts: dict[str, ArtifactRef] = {}
+        self.decisions: dict[str, Decision] = {}
         self.turns = 0
         self.tokens = 0
         self._run_exhausted = run_exhausted

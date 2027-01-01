@@ -3,6 +3,7 @@
 from google.adk.apps.app import App
 
 from helios.approvals import ApprovalPolicy
+from helios.capabilities.catalog import Capabilities
 from helios.config import HarnessConfig
 from helios.guardrails import InputGuardrail, OutputGuardrail
 from helios.models import ModelRouter, default_router
@@ -14,7 +15,8 @@ from helios.tools.registry import ToolRegistry
 
 def build_app(
     *,
-    registry: ToolRegistry,
+    registry: ToolRegistry | None = None,
+    capabilities: Capabilities | None = None,
     router: ModelRouter | None = None,
     config: HarnessConfig | None = None,
     policy: ApprovalPolicy | None = None,
@@ -24,8 +26,16 @@ def build_app(
     signals: CancelSignals | None = None,
     quota: QuotaStore | None = None,
 ) -> App:
-    """Wire the harness. Every argument left out gets the production default for ``config``."""
+    """Wire the harness. Every argument left out gets the production default for ``config``.
+
+    Give either a ``registry`` with tools, or ``capabilities`` with tools, skills and profiles.
+    """
     config = config if config is not None else HarnessConfig()
+    if (registry is None) == (capabilities is None):
+        raise ValueError("give either registry or capabilities")
+    if capabilities is None:
+        capabilities = Capabilities(registry or ToolRegistry())
+    capabilities.check_prices(config)
     if quota is None and (
         config.tenant_daily_tokens is not None or config.tenant_daily_cost_usd is not None
     ):
@@ -35,7 +45,8 @@ def build_app(
         root_agent=Orchestrator(
             name="helios",
             config=config,
-            registry=registry,
+            registry=capabilities.tools,
+            capabilities=capabilities,
             router=router if router is not None else default_router(config),
             policy=policy,
             input_guardrails=input_guardrails,

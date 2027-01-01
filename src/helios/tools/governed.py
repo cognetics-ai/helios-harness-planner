@@ -58,6 +58,17 @@ async def render_observation(
     return observation
 
 
+def describe_tool(spec: ToolSpec) -> str:
+    """Write the description that a worker sees."""
+    parts = [spec.description]
+    if spec.when_not_to_use:
+        parts.append(f"Do not use it when: {spec.when_not_to_use}")
+    for example in spec.examples:
+        note = f" ({example.note})" if example.note else ""
+        parts.append(f"Example: {json.dumps(example.args, ensure_ascii=False)}{note}")
+    return "\n\n".join(parts)
+
+
 class GovernedTool(BaseTool):
     def __init__(
         self,
@@ -72,8 +83,7 @@ class GovernedTool(BaseTool):
         requested_by: str = "",
         decided: Collection[str] = (),
     ) -> None:
-        self._function = FunctionTool(spec.fn)
-        super().__init__(name=self._function.name, description=self._function.description)
+        super().__init__(name=spec.name, description=describe_tool(spec))
         self._spec = spec
         self._guard = guard
         self._store = store
@@ -85,7 +95,17 @@ class GovernedTool(BaseTool):
         self._decided = decided
 
     def _get_declaration(self) -> FunctionDeclaration | None:
-        return self._function._get_declaration()
+        if self._spec.source == "local" and self._spec.name == self._spec.fn.__name__:
+            # ADK's own reading of a Python function, which providers are known to accept.
+            declaration = FunctionTool(self._spec.fn)._get_declaration()
+            if declaration is not None:
+                declaration.description = self.description
+            return declaration
+        return FunctionDeclaration(
+            name=self.name,
+            description=self.description,
+            parameters_json_schema=self._spec.args_schema,
+        )
 
     async def run_async(self, *, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any]:
         started = monotonic()
@@ -164,4 +184,6 @@ class GovernedTool(BaseTool):
             return "irreversible tool requires approval"
         if self._spec.effect == Effect.WRITE and self._guard.tainted:
             return "writes in a tainted attempt require approval"
+        if self._spec.effect == Effect.WRITE and not self._spec.idempotent:
+            return "a write that cannot be repeated safely requires approval"
         return None
