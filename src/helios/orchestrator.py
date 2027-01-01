@@ -3,14 +3,13 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import aclosing
 from copy import deepcopy
 from datetime import UTC, datetime
-from functools import partial
 from math import inf
 from time import monotonic
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import uuid4
 
 from google.adk.agents.base_agent import BaseAgent
@@ -18,13 +17,11 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.genai import types
-from opentelemetry import trace
-from opentelemetry.trace import Span
 from pydantic import Field, SkipValidation
 
-from helios.approvals import ApprovalPolicy, default_policy, refusal
+from helios.approvals import PLAN_ACTION, PLAN_SPEC, ApprovalPolicy, default_policy, refusal
 from helios.artifacts import ArtifactStore
-from helios.budget import RoleMeter, RunBudget
+from helios.budget import RunBudget
 from helios.config import HarnessConfig
 from helios.contracts import (
     Actor,
@@ -37,13 +34,11 @@ from helios.contracts import (
     MilestoneStatus,
     OutcomeStatus,
     PendingAction,
-    PlanDraft,
     RunState,
     RunStatus,
     WorkerOutcome,
 )
-from helios.errors import HarnessFault, RecoverableFault, classify
-from helios.gate import evaluate
+from helios.errors import HarnessFault, RecoverableFault
 from helios.guardrails import (
     DefaultOutputGuardrail,
     InputGuardrail,
@@ -53,31 +48,34 @@ from helios.guardrails import (
 )
 from helios.leases import LEASE_KEY, Lease, hold, is_live, read_lease
 from helios.logging import log_event
-from helios.models import ModelRouter, Role
-from helios.planner import make_plan
+from helios.models import ModelRouter
+from helios.plan_review import approval_request, compare_plans
 from helios.planning import ready
 from helios.redaction import redact
 from helios.runtime import metered
+from helios.steps import Steps, classified
 from helios.stores import CancelSignals, QuotaStore
-from helios.structured import RoleFailed
-from helios.synthesizer import synthesize
 from helios.telemetry import Telemetry
 from helios.tools.execution import args_sha256, execute
 from helios.tools.governed import fit, render_observation
 from helios.tools.registry import ToolRegistry, ToolSpec, tool_version
 from helios.transitions import (
+    add_answer,
     add_approval,
     apply_plan,
     apply_result,
+    ask,
     attach_result,
     claim,
     decide,
+    decide_plan,
     fail,
+    hold_plan,
+    open_questions,
     recover,
     settle,
     start_attempt,
 )
-from helios.worker import run_worker
 
 RUN_KEY = "harness:run"
 MEMORY_KEY = "harness:global_memory"
@@ -88,19 +86,11 @@ _TIME_BUDGET_EXHAUSTED = "run time budget exhausted"
 _CANCELLED = "cancelled by the user"
 
 
+CommandKind = Literal["start", "resume", "approve", "deny", "approve_plan", "deny_plan"]
+
+
 class _CancelRequested(Exception):
     """Someone asked for the run to stop while it was working."""
-
-
-async def _classified(step: Awaitable[_T]) -> _T:
-    """Await one agent step. Whatever escapes it belongs to one of the two fault families."""
-    try:
-        return await step
-    except Exception as exc:
-        fault = classify(exc)
-        if fault is exc:
-            raise
-        raise fault from exc
 
 
 def parse_command(raw: object, text: str) -> Command:
@@ -112,8 +102,14 @@ def parse_command(raw: object, text: str) -> Command:
         return Command(kind="cancel")
 
     verb, _, action_id = text.partition(" ")
-    if verb in ("/approve", "/deny") and action_id and not any(c.isspace() for c in action_id):
-        return Command(kind="approve" if verb == "/approve" else "deny", action_id=action_id)
+    kinds: dict[str, CommandKind] = {
+        "/approve": "approve",
+        "/deny": "deny",
+        "/approve-plan": "approve_plan",
+        "/deny-plan": "deny_plan",
+    }
+    if verb in kinds and action_id and not any(c.isspace() for c in action_id):
+        return Command(kind=kinds[verb], action_id=action_id)
     return Command(kind="start")
 
 
@@ -185,14 +181,17 @@ class Orchestrator(BaseAgent):
             else types.Content(role="model", parts=[types.Part(text=reply)]),
         )
 
+    def _spec(self, action: PendingAction) -> ToolSpec | None:
+        return PLAN_SPEC if action.tool == PLAN_ACTION else self.registry.get(action.tool)
+
     def _refuse(self, run: RunState, command: Command, action: PendingAction) -> str | None:
         """Return why this decision cannot be accepted. Nothing has happened yet when it is."""
         policy = self.policy or default_policy(self.config)
         actor = Actor(id=command.actor, roles=command.roles, tenant_id=command.tenant_id)
-        spec = self.registry.get(action.tool)
+        spec = self._spec(action)
         if actor.tenant_id != run.tenant_id:
             return "the run belongs to another tenant"
-        if command.kind == "deny":
+        if command.kind in ("deny", "deny_plan"):
             allowed = actor.id == run.requested_by or (
                 spec is None or policy.can_approve(actor, action, spec)
             )
@@ -206,14 +205,15 @@ class Orchestrator(BaseAgent):
             action_id=action.action_id,
             tool=action.tool,
             args_sha256=args_sha256(action.args),
-            decision="approved" if command.kind == "approve" else "denied",
+            decision="approved" if command.kind in ("approve", "approve_plan") else "denied",
             actor=command.actor,
             decided_at=self.clock(),
         )
 
     def _is_final_approval(self, action: PendingAction) -> bool:
         policy = self.policy or default_policy(self.config)
-        return len(action.approvals) + 1 >= policy.required_approvals(self.registry[action.tool])
+        spec = self._spec(action)
+        return spec is not None and len(action.approvals) + 1 >= policy.required_approvals(spec)
 
     async def _decide_action(
         self,
@@ -358,9 +358,6 @@ class Orchestrator(BaseAgent):
                 reasons.append(verdict.reason)
         return Verdict("flag" if reasons else "allow", "; ".join(reasons), reply)
 
-    def _meter(self, budget: RunBudget, role: Role) -> RoleMeter:
-        return RoleMeter(budget, partial(self.telemetry.record_usage, role))
-
     async def _is_cancelled(self, run: RunState) -> bool:
         if self.signals is None:
             return False
@@ -384,149 +381,6 @@ class Orchestrator(BaseAgent):
         except Exception as exc:
             raise RecoverableFault(f"quota store failed: {type(exc).__name__}") from exc
         budget.limit_tenant(tokens_used=used, cost_used=spent)
-
-    async def _plan(
-        self,
-        run: RunState,
-        memory: Mapping[str, MemoryEntry],
-        history: Sequence[HistoryEntry],
-        budget: RunBudget,
-        parent: Span,
-    ) -> PlanDraft:
-        with (
-            self.telemetry.span(
-                "plan", run_id=run.run_id, attempt=run.replans + 1, parent=parent
-            ) as span,
-            metered(self._meter(budget, "planner")),
-        ):
-            try:
-                draft, span.tokens = await make_plan(
-                    run,
-                    memory,
-                    history,
-                    registry=self.registry,
-                    router=self.router,
-                    config=self.config,
-                )
-            except RoleFailed as exc:
-                span.tokens = exc.tokens
-                raise
-            span.outcome = "succeeded"
-            return draft
-
-    async def _synthesize(
-        self,
-        run: RunState,
-        memory: Mapping[str, MemoryEntry],
-        store: ArtifactStore,
-        budget: RunBudget,
-        parent: Span,
-    ) -> str:
-        with (
-            self.telemetry.span("synthesis", run_id=run.run_id, parent=parent) as span,
-            metered(self._meter(budget, "synthesizer")),
-        ):
-            try:
-                answer, span.tokens = await synthesize(
-                    run, memory, store=store, router=self.router, config=self.config
-                )
-            except RoleFailed as exc:
-                span.tokens = exc.tokens
-                raise
-            span.outcome = "succeeded"
-            return answer
-
-    async def _evaluate_attempt(
-        self,
-        run: RunState,
-        mid: str,
-        outcome: WorkerOutcome,
-        store: ArtifactStore,
-        budget: RunBudget,
-        parent: Span,
-    ) -> GateDecision:
-        milestone = run.milestones[mid]
-        with (
-            self.telemetry.span(
-                "gate",
-                run_id=run.run_id,
-                milestone_id=mid,
-                attempt=milestone.attempts,
-                parent=parent,
-            ) as span,
-            metered(self._meter(budget, "verifier")),
-        ):
-            try:
-                gate = await evaluate(
-                    milestone.spec, outcome, store=store, router=self.router, config=self.config
-                )
-            except RoleFailed as exc:
-                span.tokens = exc.tokens
-                raise
-            span.tokens = gate.tokens
-            span.outcome = "passed" if gate.passed else "failed"
-            self.telemetry.record_gate(milestone.spec.acceptance_criteria, gate)
-            return gate
-
-    async def _run_attempt(
-        self,
-        run: RunState,
-        mid: str,
-        memory: Mapping[str, MemoryEntry],
-        store: ArtifactStore,
-        budget: RunBudget,
-        parent: Span,
-    ) -> tuple[WorkerOutcome, GateDecision | None]:
-        status = "interrupted"
-        try:
-            with self.telemetry.span(
-                "milestone",
-                run_id=run.run_id,
-                milestone_id=mid,
-                attempt=run.milestones[mid].attempts,
-                parent=parent,
-                default=status,
-            ) as span:
-                with metered(self._meter(budget, "worker")):
-                    outcome = await run_worker(
-                        run,
-                        mid,
-                        memory,
-                        registry=self.registry,
-                        store=store,
-                        router=self.router,
-                        config=self.config,
-                        budget=budget,
-                    )
-                span.tokens, span.outcome = outcome.tokens, outcome.status.value
-                status = span.outcome
-                self.telemetry.record_denials(
-                    sum(entry.status == "denied" for entry in outcome.ledger)
-                )
-                gate = None
-                if outcome.status == OutcomeStatus.FINISHED:
-                    try:
-                        gate = await _classified(
-                            self._evaluate_attempt(
-                                run, mid, outcome, store, budget, trace.get_current_span()
-                            )
-                        )
-                    except RoleFailed as exc:
-                        status = span.outcome = OutcomeStatus.ERROR.value
-                        outcome = outcome.model_copy(
-                            update={
-                                "status": OutcomeStatus.ERROR,
-                                "detail": str(exc),
-                                "tokens": outcome.tokens + exc.tokens,
-                            }
-                        )
-                elif outcome.status == OutcomeStatus.BUDGET_EXHAUSTED and not outcome.detail:
-                    outcome = outcome.model_copy(
-                        update={"detail": "worker exhausted its attempt budget without finishing"}
-                    )
-                return outcome, gate
-        finally:
-            self.telemetry.record_attempt(status)
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         with hold() as owner:
@@ -557,7 +411,16 @@ class Orchestrator(BaseAgent):
             if saved is not None and saved.status not in (RunStatus.SUCCEEDED, RunStatus.FAILED)
             else None
         )
+        if (
+            command.kind == "start"
+            and raw_command is None
+            and active is not None
+            and active.status == RunStatus.AWAITING_INPUT
+        ):
+            # In a chat, the next message is the answer.
+            command = Command(kind="answer", answer=goal, actor=ctx.user_id)
         action = None
+        question_id = ""
         memory: dict[str, MemoryEntry] = {}
         if command.kind == "start":
             if active is not None:
@@ -604,6 +467,35 @@ class Orchestrator(BaseAgent):
                 if reason := self._refuse(run, command, action):
                     yield reject(reason)
                     return
+            elif command.kind in ("approve_plan", "deny_plan"):
+                plan = run.pending_plan
+                if run.status != RunStatus.AWAITING_PLAN_APPROVAL or plan is None:
+                    yield reject("the run is not waiting for a plan to be approved")
+                    return
+                if plan.action_id != command.action_id:
+                    yield reject("the plan has changed. Look at it again before you decide")
+                    return
+                if reason := self._refuse(run, command, plan):
+                    yield reject(reason)
+                    return
+            elif command.kind == "answer":
+                questions = open_questions(run)
+                if not questions:
+                    yield reject("the run is not waiting for an answer")
+                    return
+                question_id = command.question_id or (
+                    next(iter(questions)) if len(questions) == 1 else ""
+                )
+                if question_id not in questions:
+                    yield reject(f"say which question you answer: {', '.join(questions)}")
+                    return
+                if command.actor != run.requested_by or command.tenant_id != run.tenant_id:
+                    yield reject("only the person who started the run can answer")
+                    return
+                if not command.answer.strip():
+                    yield reject("the answer is empty")
+                    return
+            run.last_command_id = command.id
             memory = {
                 mid: MemoryEntry.model_validate(item)
                 for mid, item in ctx.session.state.get(MEMORY_KEY, {}).items()
@@ -618,6 +510,7 @@ class Orchestrator(BaseAgent):
             run.plan_tainted = any(entry.tainted for entry in shown_history)
         running: dict[str, asyncio.Task[tuple[WorkerOutcome, GateDecision | None]]] = {}
         tasks: set[asyncio.Task[Any]] = set()
+        steps = Steps(self.registry, self.router, self.config, self.telemetry)
         budget = RunBudget(self.config, tokens=run.tokens, cost_usd=run.cost_usd)
         started_at = monotonic()
         starting_seconds = run.active_seconds
@@ -703,8 +596,8 @@ class Orchestrator(BaseAgent):
             if command.kind == "start":
                 yield commit("run_started", changes={MEMORY_KEY: {}})
                 await self._bill_tenant(run, budget)
-                with metered(self._meter(budget, "guardrail")):
-                    check = spawn(_classified(self._check_goal(goal)))
+                with metered(steps.meter(budget, "guardrail")):
+                    check = spawn(classified(self._check_goal(goal)))
                 async for beat in wait(check):
                     yield beat
                 verdict = check.result()
@@ -744,7 +637,56 @@ class Orchestrator(BaseAgent):
                         if milestone.pending is not None
                         and milestone.pending.action_id == record.action_id
                     )
+                if run.pending_plan is not None and self.clock() >= (
+                    run.pending_plan.expires_at or inf
+                ):
+                    # Ask again from the start. Earlier approvals were for a request that lapsed.
+                    now = self.clock()
+                    run.pending_plan.created_at = now
+                    run.pending_plan.expires_at = now + self.config.approval_ttl_s
+                    run.pending_plan.approvals = []
                 yield commit("run_resumed", details={"expired": expired} if expired else None)
+            elif command.kind == "answer":
+                with metered(steps.meter(budget, "guardrail")):
+                    check = spawn(classified(self._check_goal(command.answer)))
+                async for beat in wait(check):
+                    yield beat
+                verdict = check.result()
+                if verdict.action != "allow":
+                    run.flags.append(verdict.reason)
+                    yield commit(
+                        "guardrail_triggered",
+                        details={
+                            "stage": "answer",
+                            "action": verdict.action,
+                            "reason": verdict.reason,
+                        },
+                    )
+                if verdict.action != "block":
+                    run = add_answer(run, question_id, command.answer)
+                    yield commit("run_resumed", details={"answered": question_id})
+            elif command.kind in ("approve_plan", "deny_plan") and run.pending_plan is not None:
+                plan = run.pending_plan
+                record = self._record(command, plan)
+                is_final = self._is_final_approval(plan)
+                run = decide_plan(run, record, final=is_final)
+                if run.status == RunStatus.EXECUTING:
+                    run.approved_cost_usd = float(plan.args["total_cost_usd"])
+                if is_final or record.decision == "denied":
+                    self.telemetry.record_approval_wait(
+                        record.decision, max(0.0, record.decided_at - plan.created_at)
+                    )
+                yield commit(
+                    "run_resumed",
+                    details={
+                        "action_id": record.action_id,
+                        "tool": record.tool,
+                        "decision": record.decision,
+                        "actor": record.actor,
+                        "final": is_final,
+                    },
+                )
+                record = None
             elif action is not None:
                 record = self._record(command, action)
                 if await self._is_cancelled(run):
@@ -815,17 +757,35 @@ class Orchestrator(BaseAgent):
                     break
 
                 if run.status == RunStatus.PLANNING:
+                    before = run
                     planning = spawn(
-                        _classified(self._plan(run, memory, history, budget, run_span))
+                        classified(steps.draft(run, memory, shown_history, budget, run_span))
                     )
                     async for beat in wait(planning):
                         yield beat
-                    draft = planning.result()
+                    decision, draft = planning.result()
                     if reason := budget_failure():
                         run = fail(run, reason)
                         break
+                    if draft is None:
+                        run = fail(run, "the request is outside what this assistant is for")
+                        break
+                    run.intake = run.intake or decision
+                    if draft.clarifying_question is not None:
+                        question = redact(draft.clarifying_question, self.config.redact_results)
+                        run = ask(run, question)
+                        break
                     run = apply_plan(run, draft)
-                    yield commit("plan_committed", details={"milestones": list(run.milestones)})
+                    if draft.milestones:
+                        # In the same commit as the plan, or a crash could start it unapproved.
+                        request = approval_request(run, self.config, now=self.clock())
+                        run = run if request is None else hold_plan(run, request)
+                    shown: dict[str, Any] = {"milestones": list(run.milestones)}
+                    if decision is not None and decision.tier != "plan" and not before.replans:
+                        shown["tier"] = decision.tier
+                    yield commit("plan_committed", details=shown)
+                    if before.replans:
+                        yield commit("plan_revised", details=compare_plans(before, run))
                     continue
 
                 if store is None:
@@ -834,7 +794,7 @@ class Orchestrator(BaseAgent):
 
                 if run.status == RunStatus.SYNTHESIZING:
                     writing = spawn(
-                        _classified(self._synthesize(run, memory, store, budget, run_span))
+                        classified(steps.synthesize(run, memory, store, budget, run_span))
                     )
                     async for beat in wait(writing):
                         yield beat
@@ -857,7 +817,7 @@ class Orchestrator(BaseAgent):
                         name: entry.model_copy(deep=True) for name, entry in memory.items()
                     }
                     running[mid] = spawn(
-                        self._run_attempt(snapshot, mid, memory_snapshot, store, budget, run_span)
+                        steps.run_attempt(snapshot, mid, memory_snapshot, store, budget, run_span)
                     )
 
                 if not running:
@@ -874,6 +834,17 @@ class Orchestrator(BaseAgent):
                     yield beat
                 for mid in sorted(mid for mid, task in running.items() if task.done()):
                     outcome, gate = running.pop(mid).result()
+                    if (
+                        outcome.status == OutcomeStatus.NEEDS_INPUT
+                        and run.questions_asked >= self.config.max_clarifications
+                    ):
+                        # A sibling used the last question while this one was running.
+                        outcome = outcome.model_copy(
+                            update={
+                                "status": OutcomeStatus.BLOCKED,
+                                "detail": f"no more questions may be asked: {outcome.question}",
+                            }
+                        )
                     run = apply_result(
                         run, mid, outcome, gate, max_attempts=self.config.max_attempts
                     )
@@ -929,6 +900,38 @@ class Orchestrator(BaseAgent):
             )
             return
 
+        if run.status == RunStatus.AWAITING_INPUT:
+            asked = open_questions(run)
+            yield commit(
+                "input_required",
+                details={"questions": asked},
+                reply="\n".join(asked.values())
+                if len(asked) == 1
+                else "\n".join(f"{name}: {text}" for name, text in asked.items()),
+                release=True,
+            )
+            return
+        if run.status == RunStatus.AWAITING_PLAN_APPROVAL and run.pending_plan is not None:
+            plan = run.pending_plan
+            yield commit(
+                "plan_approval_required",
+                details={
+                    "action_id": plan.action_id,
+                    "reason": plan.reason,
+                    "estimate": plan.args["estimate"],
+                    "milestones": plan.args["milestones"],
+                    "expires_at": plan.expires_at,
+                },
+                reply="\n".join(
+                    [
+                        f"Plan {plan.action_id} needs approval: {plan.reason}",
+                        *(f"{item['id']}: {item['title']}" for item in plan.args["milestones"]),
+                    ]
+                ),
+                release=True,
+            )
+            return
+
         try:
             await self._bill_tenant(run, budget)
         except RecoverableFault as exc:
@@ -939,7 +942,7 @@ class Orchestrator(BaseAgent):
         tainted = run.plan_tainted or any(m.tainted for m in run.milestones.values())
         if run.status == RunStatus.SUCCEEDED:
             try:
-                verdict = await _classified(self._check_reply(run.final_answer, tainted=tainted))
+                verdict = await classified(self._check_reply(run.final_answer, tainted=tainted))
             except (HarnessFault, RecoverableFault):
                 # Fail closed: an unchecked reply is not released.
                 self.telemetry.record_harness_fault()

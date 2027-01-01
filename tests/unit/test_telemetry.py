@@ -60,15 +60,10 @@ async def test_span_tree_for_a_run(
 
     run = _state(events[-1])
     items = exporter.get_finished_spans()
-    assert len(items) == 5
+    assert len(items) == 7
     spans = {span.name: span for span in items}
-    assert set(spans) == {
-        "helios.run",
-        "helios.plan",
-        "helios.milestone",
-        "helios.gate",
-        "helios.synthesis",
-    }
+    kinds = ("run", "intake", "plan", "critique", "milestone", "gate", "synthesis")
+    assert set(spans) == {f"helios.{kind}" for kind in kinds}
     root = spans["helios.run"]
     plan = spans["helios.plan"]
     milestone = spans["helios.milestone"]

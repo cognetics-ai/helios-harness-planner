@@ -196,7 +196,9 @@ async def _provider_outage(_monkeypatch: pytest.MonkeyPatch, _tmp_path: Path) ->
             requests.append(kwargs)
             raise ConnectionError("provider offline")
 
-    config = HarnessConfig(planner_model="openai/test-planner", model_retries=3)
+    config = HarnessConfig(
+        planner_model="openai/test-planner", model_retries=3, intake_enabled=False
+    )
     route = default_router(config)
 
     def outage(role: Role, attempt: int) -> BaseLlm:

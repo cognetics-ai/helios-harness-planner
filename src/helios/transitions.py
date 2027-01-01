@@ -3,10 +3,12 @@
 from helios.contracts import (
     ApprovalRecord,
     ArtifactRef,
+    Clarification,
     GateDecision,
     MilestoneState,
     MilestoneStatus,
     OutcomeStatus,
+    PendingAction,
     PlanDraft,
     RunState,
     RunStatus,
@@ -43,6 +45,8 @@ def _dependencies_passed(run: RunState, milestone: MilestoneState) -> bool:
 
 def apply_plan(run: RunState, draft: PlanDraft) -> RunState:
     _require_run_status(run, RunStatus.PLANNING)
+    if draft.clarifying_question is not None:
+        raise IllegalTransition("a question is not a plan")
     updated = run.model_copy(deep=True)
     if draft.direct_answer is not None:
         if draft.milestones:
@@ -121,6 +125,13 @@ def apply_result(
         milestone.status = MilestoneStatus.AWAITING_APPROVAL
         milestone.pending = outcome.pending.model_copy(deep=True)
         milestone.attempts -= 1
+    elif outcome.status == OutcomeStatus.NEEDS_INPUT:
+        if not outcome.question:
+            raise IllegalTransition("an input outcome requires a question")
+        milestone.status = MilestoneStatus.AWAITING_INPUT
+        milestone.question = outcome.question
+        milestone.attempts -= 1
+        updated.questions_asked += 1
     else:
         retryable = outcome.status in (OutcomeStatus.NO_FINISH, OutcomeStatus.ERROR)
         milestone.status = retry_status if retryable else MilestoneStatus.FAILED
@@ -143,6 +154,9 @@ def settle(run: RunState, *, max_replans: int) -> RunState:
     if any(m.status == MilestoneStatus.AWAITING_APPROVAL for m in milestones):
         updated.status = RunStatus.PAUSED
         return updated
+    if any(m.status == MilestoneStatus.AWAITING_INPUT for m in milestones):
+        updated.status = RunStatus.AWAITING_INPUT
+        return updated
 
     failed = [
         f"{mid}: {m.feedback}"
@@ -164,6 +178,77 @@ def settle(run: RunState, *, max_replans: int) -> RunState:
         raise IllegalTransition("milestone deadlock while settling an executing run")
 
     return updated
+
+
+def ask(run: RunState, question: str) -> RunState:
+    """Put a question about the whole run to the user. Planning goes on when it is answered."""
+    _require_run_status(run, RunStatus.PLANNING)
+    updated = run.model_copy(deep=True)
+    updated.status = RunStatus.AWAITING_INPUT
+    updated.question = question
+    updated.questions_asked += 1
+    return updated
+
+
+def open_questions(run: RunState) -> dict[str, str]:
+    """Return every open question by ID. The run's own question is called ``run``."""
+    if run.status != RunStatus.AWAITING_INPUT:
+        return {}
+    if run.question:
+        return {"run": run.question}
+    return {
+        mid: m.question
+        for mid, m in run.milestones.items()
+        if m.status == MilestoneStatus.AWAITING_INPUT
+    }
+
+
+def add_answer(run: RunState, question_id: str, text: str) -> RunState:
+    questions = open_questions(run)
+    if question_id not in questions:
+        raise IllegalTransition(f"no open question with ID {question_id!r}")
+    updated = run.model_copy(deep=True)
+    if question_id == "run":
+        updated.clarifications.append(
+            Clarification(question=run.question, answer=text, source=question_id)
+        )
+        updated.question = ""
+        updated.status = RunStatus.PLANNING
+        return updated
+    milestone = updated.milestones[question_id]
+    milestone.answers.append(f"You asked: {milestone.question}\nThe user answered: {text}")
+    milestone.question = ""
+    milestone.status = MilestoneStatus.PENDING
+    if len(questions) == 1:
+        updated.status = RunStatus.EXECUTING
+    return updated
+
+
+def hold_plan(run: RunState, pending: PendingAction) -> RunState:
+    """Keep an accepted plan from starting until a person has approved it."""
+    _require_run_status(run, RunStatus.EXECUTING)
+    updated = run.model_copy(deep=True)
+    updated.status = RunStatus.AWAITING_PLAN_APPROVAL
+    updated.pending_plan = pending.model_copy(deep=True)
+    return updated
+
+
+def decide_plan(run: RunState, record: ApprovalRecord, *, final: bool) -> RunState:
+    """Record a decision about the plan. It starts when the last required approval is in."""
+    _require_run_status(run, RunStatus.AWAITING_PLAN_APPROVAL)
+    updated = run.model_copy(deep=True)
+    pending = updated.pending_plan
+    if pending is None or pending.action_id != record.action_id:
+        raise IllegalTransition(f"no pending plan with ID {record.action_id!r}")
+    if record.decision == "approved" and not final:
+        pending.approvals.append(record.model_copy(deep=True))
+        return updated
+    updated.approvals.extend([*pending.approvals, record.model_copy(deep=True)])
+    updated.pending_plan = None
+    if record.decision == "approved":
+        updated.status = RunStatus.EXECUTING
+        return updated
+    return fail(updated, "the plan was denied")
 
 
 def _awaiting(run: RunState, action_id: str) -> str:
@@ -241,6 +326,7 @@ def fail(run: RunState, reason: str) -> RunState:
     updated = run.model_copy(deep=True)
     updated.status = RunStatus.FAILED
     updated.failure = reason
+    updated.question, updated.pending_plan = "", None
     if updated.executing is not None:
         # The call started and nobody saw it end.
         updated.executing.result = "unknown"

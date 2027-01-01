@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from uuid import uuid4
 
-from helios.contracts import Command, RunState, RunStatus
+from helios.contracts import WAITING_STATUSES, Command, RunState, RunStatus
 from helios.logging import log_event
 from helios.service import HarnessService, SessionBusy
 from helios.stores import Job, JobQueue
@@ -51,6 +51,31 @@ class QueueExecutor:
         command = await self._service.identify(command, user_id, actor)
         return await self.submit(user_id, session_id, command)
 
+    async def approve_plan(
+        self, *, user_id: str, session_id: str, action_id: str, actor: str
+    ) -> str:
+        command = Command(kind="approve_plan", action_id=action_id)
+        command = await self._service.identify(command, user_id, actor)
+        return await self.submit(user_id, session_id, command)
+
+    async def deny_plan(self, *, user_id: str, session_id: str, action_id: str, actor: str) -> str:
+        command = Command(kind="deny_plan", action_id=action_id)
+        command = await self._service.identify(command, user_id, actor)
+        return await self.submit(user_id, session_id, command)
+
+    async def answer(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        answer: str,
+        question_id: str | None = None,
+        actor: str | None = None,
+    ) -> str:
+        command = Command(kind="answer", answer=answer, question_id=question_id)
+        command = await self._service.identify(command, user_id, actor)
+        return await self.submit(user_id, session_id, command)
+
 
 def _redelivered(command: Command, run: RunState | None) -> Command | None:
     """Decide what is left of a command that another worker may have started.
@@ -63,12 +88,16 @@ def _redelivered(command: Command, run: RunState | None) -> Command | None:
         began = run is not None and run.command_id == command.id
         return command if command.kind == "start" and not began else None
     resume = Command(kind="resume", id=command.id, actor=command.actor, automatic=True)
+    if run.last_command_id == command.id and command.kind == "answer":
+        return None if run.status in WAITING_STATUSES else resume
     if command.kind == "start":
         return resume if run.command_id == command.id else command
-    if run.executing is not None or run.status != RunStatus.PAUSED:
+    if run.executing is not None or run.status not in WAITING_STATUSES:
         return resume
     waiting = {m.pending.action_id for m in run.milestones.values() if m.pending is not None}
-    return command if command.kind == "resume" or command.action_id in waiting else None
+    if run.pending_plan is not None:
+        waiting.add(run.pending_plan.action_id)
+    return command if command.kind in ("resume", "answer") or command.action_id in waiting else None
 
 
 class QueueWorker:

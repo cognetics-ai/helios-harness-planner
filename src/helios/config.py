@@ -37,6 +37,8 @@ class HarnessConfig(BaseSettings):
         default=("openai/gpt-6-luna", "openai/gpt-6.2-sol"), min_length=1
     )
     guardrail_model: str = "openai/gpt-6-luna"
+    intake_model: str = "openai/gpt-6-luna"
+    critic_model: str = "openai/gpt-6-luna"
 
     max_iterations: int = Field(default=5, ge=1, le=25)
     max_tool_calls: int = Field(default=5, ge=1, le=50)
@@ -70,6 +72,15 @@ class HarnessConfig(BaseSettings):
     irreversible_approvals: int = Field(default=2, ge=1)
     four_eyes: bool = True
 
+    intake_enabled: bool = True
+    # What this deployment is for. Requests outside it are turned away. Empty means anything goes.
+    scope_description: str = ""
+    max_clarifications: int = Field(default=2, ge=0)
+    plan_critic_enabled: bool = True
+    plan_confirm_cost_usd: float | None = Field(default=None, ge=0)
+    confirm_high_risk_plans: bool = True
+    estimated_tokens_per_call: int = Field(default=3000, ge=1)
+
     audit_path: str | None = None
     log_json: bool = False
 
@@ -100,6 +111,8 @@ class HarnessConfig(BaseSettings):
             self.verifier_model,
             self.synthesizer_model,
             self.guardrail_model,
+            self.intake_model,
+            self.critic_model,
             *self.worker_models,
         }
 
@@ -107,7 +120,8 @@ class HarnessConfig(BaseSettings):
     def _check_together(self) -> Self:
         if self.lease_heartbeat_s * 2 > self.lease_ttl_s:
             raise ValueError("lease_ttl_s must be at least twice lease_heartbeat_s")
-        if self.max_run_cost_usd is not None or self.tenant_daily_cost_usd is not None:
+        limits = (self.max_run_cost_usd, self.tenant_daily_cost_usd, self.plan_confirm_cost_usd)
+        if any(limit is not None for limit in limits):
             unpriced = sorted(self.models() - self.model_prices.keys())
             if unpriced:
                 raise ValueError(f"a cost limit needs model_prices for {', '.join(unpriced)}")

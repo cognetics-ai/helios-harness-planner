@@ -38,6 +38,8 @@ class Telemetry:
         self._faults = meter.create_counter("helios.harness_faults")
         self._criteria = meter.create_counter("helios.gate.criteria")
         self._recoveries = meter.create_counter("helios.recoveries")
+        self._intake = meter.create_counter("helios.intake")
+        self._reviews = meter.create_counter("helios.plan.reviews")
         self._duration = meter.create_histogram("helios.run.duration", unit="s")
         self._run_tokens = meter.create_histogram("helios.run.tokens")
         self._run_cost = meter.create_histogram("helios.run.cost", unit="USD")
@@ -69,7 +71,7 @@ class Telemetry:
     @contextmanager
     def span(
         self,
-        kind: Literal["plan", "milestone", "gate", "synthesis"],
+        kind: Literal["intake", "direct", "plan", "critique", "milestone", "gate", "synthesis"],
         *,
         run_id: str,
         parent: trace.Span,
@@ -109,6 +111,12 @@ class Telemetry:
 
     def record_replan(self) -> None:
         self._replans.add(1)
+
+    def record_intake(self, tier: str) -> None:
+        self._intake.add(1, {"kind": tier})
+
+    def record_plan_review(self, result: str) -> None:
+        self._reviews.add(1, {"result": result})
 
     def record_recovery(self) -> None:
         self._recoveries.add(1)

@@ -1,3 +1,4 @@
+import json
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -10,7 +11,7 @@ from google.adk.cli.utils.agent_loader import AgentLoader
 
 from helios import app as app_module
 from helios.app import build_app
-from helios.cli import main
+from helios.cli import WAITING, main
 from helios.config import HarnessConfig
 from helios.contracts import Command
 from helios.orchestrator import Orchestrator
@@ -224,3 +225,43 @@ def test_cli_needs_a_database_in_production(
     monkeypatch.setenv("HELIOS_ENV", "prod")
     assert main(["status", "--tools", "apps.helios_app.tools:demo_registry"]) == 1
     assert "HELIOS_DB_URL" in capsys.readouterr().err
+
+
+def test_cli_asks_the_question_and_confirms_the_plan(
+    cli_options: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ready = {
+        "in_scope": True,
+        "intent": "",
+        "tier": "plan",
+        "risk": "high",
+        "missing_info": [],
+        "clarifying_question": None,
+    }
+    harness = Harness(
+        intake=[
+            text(json.dumps({**ready, "clarifying_question": "Which folder?"})),
+            text(json.dumps(ready)),
+        ],
+        planner=[_plan(_milestone("m1"))],
+    )
+    monkeypatch.setattr(app_module, "default_router", lambda config: harness.route)
+    replies = iter(["", "the old one", "n"])
+    prompts = []
+
+    def reply(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(replies)
+
+    monkeypatch.setattr("builtins.input", reply)
+
+    assert main(["run", "Delete a folder", *cli_options]) == WAITING
+    assert "helios answer TEXT --question run" in capsys.readouterr().out
+    assert main(["status", *cli_options]) == 0
+    assert "question run: Which folder?" in capsys.readouterr().out
+    assert main(["resume", *cli_options]) == 1
+    output = capsys.readouterr().out
+    assert prompts == ["Which folder?\n> ", "Which folder?\n> ", "Approve? [y/N] "]
+    assert "model_calls" in output and "the plan was denied" in output
+    assert main(["approve-plan", "x", *cli_options]) == 1
+    assert main(["answer", "x", *cli_options]) == 1

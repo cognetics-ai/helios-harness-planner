@@ -9,7 +9,7 @@ from helios.config import HarnessConfig
 from helios.contracts import MemoryEntry, MilestoneStatus, RunState
 from helios.errors import RecoverableFault, describe
 from helios.models import ModelRouter
-from helios.rendering import block
+from helios.rendering import block, clarifications
 from helios.runtime import run_isolated
 from helios.structured import RoleFailed
 
@@ -61,6 +61,7 @@ async def synthesize(
     message = "\n\n".join(
         [
             block("goal", run.goal),
+            *clarifications(run.clarifications),
             block(
                 "memory",
                 [

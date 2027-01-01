@@ -256,7 +256,8 @@ async def test_only_granted_tools_are_declared(
         if isinstance(tool, types.Tool)
         for declaration in tool.function_declarations or ()
     }
-    assert names == {"lookup", "read_artifact", "write_artifact", "finish_task", "report_blocked"}
+    controls = {"read_artifact", "write_artifact", "finish_task", "report_blocked", "ask_user"}
+    assert names == {"lookup", *controls}
     assert request.config.tool_config is not None
     assert request.config.tool_config.function_calling_config is not None
     assert (
