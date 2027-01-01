@@ -9,7 +9,10 @@ from google.adk.artifacts import InMemoryArtifactService
 from helios.artifacts import ArtifactStore
 from helios.config import HarnessConfig
 from helios.contracts import (
+    ChunkReport,
     Criterion,
+    Finding,
+    GateDecision,
     Judgement,
     MilestoneSpec,
     OutcomeStatus,
@@ -19,7 +22,7 @@ from helios.contracts import (
 )
 from helios.gate import evaluate
 from helios.structured import RoleFailed
-from tests.support.scripted_llm import ScriptedLlm, text
+from tests.support.scripted_llm import ScriptedLlm, Turn, text
 
 _SCHEMA = '{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}'
 
@@ -302,7 +305,7 @@ async def test_verifier_sees_ledger_but_not_observations(store: ArtifactStore) -
         outcome,
         store=store,
         router=Mock(return_value=model),
-        config=HarnessConfig(max_observation_chars=200),
+        config=HarnessConfig(max_observation_chars=200, max_verifier_chunks=1),
     )
 
     assert decision.passed
@@ -349,3 +352,125 @@ async def test_verifier_failure_raises_role_failed(
 
     assert exc_info.value.tokens == expected_tokens
     assert len(model.requests) == expected_calls
+
+
+def _chunks(*findings: tuple[str, str, str]) -> Turn:
+    report = ChunkReport(
+        findings=[
+            Finding.model_validate({"criterion_id": cid, "relation": relation, "quote": quote})
+            for cid, relation, quote in findings
+        ]
+    )
+    return text(report.model_dump_json())
+
+
+async def test_every_part_of_a_large_artifact_is_read(store: ArtifactStore) -> None:
+    content = "start " + "x" * 400 + " the total is\n wrong"
+    large = await store.put("m1.a1", "report.txt", content)
+    small = await store.put("m1.a1", "note.txt", "A note")
+    model = ScriptedLlm(
+        _chunks(("c1", "supports", "start")),
+        _chunks(),
+        _chunks(("c1", "contradicts", "total is wrong")),
+        text(_report(_judgement("c1", False)).model_dump_json()),
+    )
+    decision = await evaluate(
+        _spec(_semantic("c1")),
+        WorkerOutcome(status=OutcomeStatus.FINISHED, artifacts=[large, small]),
+        store=store,
+        router=Mock(return_value=model),
+        config=HarnessConfig(max_observation_chars=200),
+    )
+    assert not decision.passed and decision.tokens == 60
+    parts = [json.loads(_section(_prompt(model, n), "part")) for n in range(3)]
+    assert [part["from_char"] for part in parts] == [0, 180, 360]
+    assert parts[2]["content"] == content[360:]
+    described, note = json.loads(_section(_prompt(model, 3), "artifacts"))
+    assert described["unread_chars"] == 0 and described["total_chars"] == len(content)
+    assert [(item["from_char"], item["relation"]) for item in described["findings"]] == [
+        (0, "supports"),
+        (360, "contradicts"),
+    ]
+    assert note == {"name": "note.txt", "content": "A note", "cut": False}
+
+
+async def test_parts_are_shared_between_artifacts(store: ArtifactStore) -> None:
+    refs = [await store.put("m1.a1", name, name[0] * 1000) for name in ("a.txt", "b.txt")]
+    model = ScriptedLlm(*[_chunks()] * 3, text(_report(_judgement("c1")).model_dump_json()))
+    await evaluate(
+        _spec(_semantic("c1")),
+        WorkerOutcome(status=OutcomeStatus.FINISHED, artifacts=refs),
+        store=store,
+        router=Mock(return_value=model),
+        config=HarnessConfig(max_observation_chars=200, max_verifier_chunks=3),
+    )
+    first, second = json.loads(_section(_prompt(model, 3), "artifacts"))
+    assert (first["unread_chars"], second["unread_chars"]) == (620, 800)
+
+
+@pytest.mark.parametrize(
+    "finding", [("c1", "supports", "invented"), ("c9", "supports", "x"), ("c1", "supports", " ")]
+)
+async def test_findings_must_be_real_quotes(
+    store: ArtifactStore, finding: tuple[str, str, str]
+) -> None:
+    ref = await store.put("m1.a1", "report.txt", "x" * 300)
+    model = ScriptedLlm(*[_chunks(finding)] * 2)
+    with pytest.raises(RoleFailed) as error:
+        await evaluate(
+            _spec(_semantic("c1")),
+            WorkerOutcome(status=OutcomeStatus.FINISHED, artifacts=[ref]),
+            store=store,
+            router=Mock(return_value=model),
+            config=HarnessConfig(max_observation_chars=200, max_repairs=0),
+        )
+    assert error.value.tokens == 30, "an unread part fails the gate, and its cost is counted"
+
+
+async def _vote(store: ArtifactStore, *turns: Turn, votes: int = 3) -> GateDecision:
+    model = ScriptedLlm(*turns)
+    router = Mock(return_value=model)
+    decision = await evaluate(
+        _spec(_semantic("c1"), _semantic("c2")),
+        WorkerOutcome(status=OutcomeStatus.FINISHED, summary="A summary"),
+        store=store,
+        router=router,
+        config=HarnessConfig(verifier_votes=votes, max_repairs=0),
+    )
+    assert [item.args for item in router.call_args_list] == [
+        ("verifier", vote) for vote in range(1, votes + 1)
+    ]
+    return decision
+
+
+async def test_majority_decides_each_criterion(store: ArtifactStore) -> None:
+    def ballot(first: bool, second: bool, feedback: str) -> Turn:
+        report = _report(_judgement("c1", first), _judgement("c2", second), feedback=feedback)
+        return text(report.model_dump_json())
+
+    decision = await _vote(
+        store, ballot(True, True, "fine"), ballot(True, False, "c2!"), ballot(False, False, "both")
+    )
+    assert [item.passed for item in decision.judgements] == [True, False]
+    assert not decision.passed and decision.disputed == ["c1", "c2"] and decision.tokens == 45
+    assert decision.feedback == "c2: evidence for c2\nc2!"
+
+    agreed = await _vote(store, *[ballot(True, True, "")] * 3)
+    assert agreed.passed and not agreed.disputed
+
+
+async def test_a_missing_vote_never_counts_as_a_pass(store: ArtifactStore) -> None:
+    def ballot(passed: bool) -> Turn:
+        report = _report(_judgement("c1", passed), _judgement("c2", passed))
+        return text(report.model_dump_json())
+
+    down = ConnectionError("down")
+    assert (await _vote(store, ballot(True), down, ballot(True))).passed
+    assert not (await _vote(store, ballot(True), down, ballot(False))).passed
+    with pytest.raises(RoleFailed):
+        await _vote(store, ballot(True), down, down)
+
+
+def test_an_even_number_of_votes_is_refused() -> None:
+    with pytest.raises(ValueError, match="must be odd"):
+        HarnessConfig(verifier_votes=2)

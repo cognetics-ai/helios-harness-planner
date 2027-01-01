@@ -1,16 +1,11 @@
 """Validate plan drafts and query milestone dependencies."""
 
-import json
 import re
 from collections.abc import Collection, Container, Iterable, Mapping
 from graphlib import CycleError, TopologicalSorter
-from typing import NoReturn
-
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError
-from jsonschema.validators import validator_for
 
 from helios.contracts import MilestoneSpec, MilestoneState, MilestoneStatus, PlanDraft
+from helios.schemas import load_schema
 
 _MILESTONE_ID = re.compile(r"m[1-9][0-9]{0,3}")
 _ARTIFACT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}(\.[A-Za-z0-9]{1,8})?")
@@ -20,22 +15,6 @@ class PlanInvalid(ValueError):
     def __init__(self, errors: list[str]) -> None:
         self.errors = errors
         super().__init__("\n".join(errors))
-
-
-def _reject_non_json_constant(value: str) -> NoReturn:
-    raise ValueError(f"{value} is not a JSON value")
-
-
-def _check_json_schema(expected: str) -> None:
-    schema = json.loads(expected, parse_constant=_reject_non_json_constant)
-    if isinstance(schema, bool):
-        return
-    if not isinstance(schema, dict):
-        raise ValueError("a JSON Schema must be an object or a boolean")
-    if not isinstance(schema.get("$schema", ""), str):
-        raise ValueError("$schema must be a string")
-
-    validator_for(schema, default=Draft202012Validator).check_schema(schema)
 
 
 def _check_criteria(milestone: MilestoneSpec, errors: list[str]) -> None:
@@ -59,9 +38,7 @@ def _check_criteria(milestone: MilestoneSpec, errors: list[str]) -> None:
             errors.append(f"{label} requires expected for {criterion.kind}")
         elif criterion.kind == "artifact_json_schema":
             try:
-                _check_json_schema(criterion.expected)
-            except SchemaError as exc:
-                errors.append(f"{label} has invalid JSON Schema: {exc.message}")
+                load_schema(criterion.expected)
             except (ValueError, RecursionError) as exc:
                 errors.append(f"{label} has invalid JSON Schema: {exc}")
 

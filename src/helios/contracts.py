@@ -78,6 +78,18 @@ class VerifierReport(Wire):
     feedback: str
 
 
+class Finding(Wire):
+    """What one part of a large artifact says about a criterion."""
+
+    criterion_id: str
+    relation: Literal["supports", "contradicts"]
+    quote: str
+
+
+class ChunkReport(Wire):
+    findings: list[Finding]
+
+
 class ArtifactRef(Record):
     name: str
     key: str
@@ -99,6 +111,8 @@ class ToolCallRecord(Record):
     args_sha256: str
     status: Literal["ok", "error", "denied", "approval_required"]
     duration_ms: int
+    call_id: str = ""
+    args_summary: str = ""
 
 
 class Actor(Record):
@@ -192,6 +206,8 @@ class GateDecision(Record):
     judgements: list[Judgement]
     feedback: str
     tokens: int = 0
+    # Criteria on which the votes differed.
+    disputed: list[str] = Field(default_factory=list)
 
 
 class MilestoneStatus(StrEnum):

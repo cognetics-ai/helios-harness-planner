@@ -173,6 +173,17 @@ async def test_approve_runs_the_stored_call_once_and_continues(
     assert events[0].actions.state_delta["harness:command"] is None
 
 
+async def test_verifier_is_told_what_the_harness_ran(
+    publisher: tuple[ToolRegistry, list[tuple[str, dict[str, Any]]]],
+) -> None:
+    harness = _publishing_run(publisher[0])
+    (pending,) = _actions(await harness.run("Publish the draft"))
+    await harness.run(f"/approve {pending.action_id}")
+
+    prompt = harness.verifier.seen_text()
+    assert "<approved_actions>" in prompt and "publish" in prompt.split("<approved_actions>")[1]
+
+
 async def test_deny_never_runs_the_action(
     publisher: tuple[ToolRegistry, list[tuple[str, dict[str, Any]]]],
 ) -> None:

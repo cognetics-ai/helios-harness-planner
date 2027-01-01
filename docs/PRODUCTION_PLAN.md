@@ -33,6 +33,9 @@ Found by reading the code against `SPEC.md`. Each one has a regression test.
 | G11 | **Provider exceptions arrive as ADK error events**, so type information was lost. | A bug in an adapter looked like an outage and was retried | 0 |
 | G12 | **New required `Wire` fields break saved sessions.** | Paused runs could not be resumed after an upgrade | 4 |
 | G13 | **A remote image in a reply can carry data out** when the user's client renders it. | Exfiltration without any tool call | 1 |
+| G14 | **The verifier never saw calls that ran after approval.** The harness runs them, so they were missing from the next attempt's ledger, and the verifier is told to reject claims that the ledger does not support. | A truthful "message sent" could fail the gate and cause a replan | 5 |
+| G15 | **Parallel milestones could both write**, or read what another was changing. | Lost updates that no gate could see | 4 |
+| G16 | **A schema could hang the process without a regex**, through references that expand into each other or `uniqueItems` on a large array. | As G7 | 5 |
 
 ## 3. Recommendations: accepted, adjusted, declined
 

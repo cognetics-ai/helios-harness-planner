@@ -81,6 +81,10 @@ class HarnessConfig(BaseSettings):
     confirm_high_risk_plans: bool = True
     estimated_tokens_per_call: int = Field(default=3000, ge=1)
 
+    # Parts of large artifacts that one gate check may read. 1 judges an excerpt instead.
+    max_verifier_chunks: int = Field(default=8, ge=1)
+    verifier_votes: int = Field(default=1, ge=1, le=9)
+
     capabilities_dir: str | None = None
     # How many tools, skills and profiles of each kind the planner sees.
     capability_top_k: int = Field(default=20, ge=1)
@@ -125,6 +129,8 @@ class HarnessConfig(BaseSettings):
     def _check_together(self) -> Self:
         if self.lease_heartbeat_s * 2 > self.lease_ttl_s:
             raise ValueError("lease_ttl_s must be at least twice lease_heartbeat_s")
+        if self.verifier_votes % 2 == 0:
+            raise ValueError("verifier_votes must be odd, so that a vote cannot tie")
         limits = (self.max_run_cost_usd, self.tenant_daily_cost_usd, self.plan_confirm_cost_usd)
         if any(limit is not None for limit in limits):
             unpriced = sorted(self.models() - self.model_prices.keys())

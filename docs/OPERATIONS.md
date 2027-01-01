@@ -32,6 +32,7 @@ registry.
 | `HELIOS_MAX_CLARIFICATIONS` | Questions a run may ask the user. `0` turns them off. |
 | `HELIOS_PLAN_CONFIRM_COST_USD`, `HELIOS_CONFIRM_HIGH_RISK_PLANS`, `HELIOS_ESTIMATED_TOKENS_PER_CALL` | When a person has to accept a plan before it starts. |
 | `HELIOS_CAPABILITIES_DIR`, `HELIOS_CAPABILITY_TOP_K` | The directory with skills, profiles, MCP servers and tool notes, and how many of each the planner sees. |
+| `HELIOS_MAX_VERIFIER_CHUNKS`, `HELIOS_VERIFIER_VOTES` | How thoroughly the gate reads large artifacts, and how many verdicts it takes. Each part and each vote is a model call. |
 | `HELIOS_PARALLEL_POLICY` | `independent_reads_only` runs milestones with write tools alone. `always` allows overlap. |
 | `HELIOS_MAX_GOAL_CHARS`, `HELIOS_GUARDRAIL_MODEL`, `HELIOS_GUARDRAIL_MODEL_ENABLED`, `HELIOS_REDACT_RESULTS` | Input and output guardrails. |
 
@@ -163,7 +164,7 @@ observations out of telemetry and logs, including in any separate ADK instrument
 | Intake and plan reviews | `helios.intake` by tier, with `error` when it failed, and `helios.plan.reviews` by result. A critic that fails most plans points at the planner or at the critic's model. |
 | Cost | `helios.cost` by role and model, and `helios.run.cost` for successful runs. |
 | Model latency | `helios.model.duration` by role and model. |
-| Gate quality | `helios.gate.criteria` by kind and result. |
+| Gate quality | `helios.gate.criteria` by kind and result, and `helios.gate.disputes` when votes differ. Many disputes mean that criteria are vague. |
 | Recoveries and faults | Alert on any `helios.harness_faults`. A rise in `helios.recoveries` means processes are dying. |
 | Terminal failures and tool denials | Track `helios.runs` with `status=failed` and increases in `helios.denials`. Use outcome metadata to distinguish budget pressure from approval policy. |
 

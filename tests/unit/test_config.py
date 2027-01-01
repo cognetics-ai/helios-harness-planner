@@ -57,6 +57,8 @@ def test_defaults_match_spec() -> None:
         "plan_confirm_cost_usd": None,
         "confirm_high_risk_plans": True,
         "estimated_tokens_per_call": 3000,
+        "max_verifier_chunks": 8,
+        "verifier_votes": 1,
         "capabilities_dir": None,
         "capability_top_k": 20,
         "parallel_policy": "independent_reads_only",
