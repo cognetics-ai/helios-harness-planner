@@ -2,6 +2,7 @@
 
 from helios.contracts import (
     ApprovalRecord,
+    ArtifactRef,
     GateDecision,
     MilestoneState,
     MilestoneStatus,
@@ -61,6 +62,8 @@ def apply_plan(run: RunState, draft: PlanDraft) -> RunState:
     kept.update(
         {spec.id: MilestoneState(spec=spec.model_copy(deep=True)) for spec in draft.milestones}
     )
+    # The planner read summaries and failures. If any came from a tainted attempt, so did this plan.
+    updated.plan_tainted |= any(milestone.tainted for milestone in updated.milestones.values())
     updated.milestones = kept
     updated.status = RunStatus.EXECUTING
     updated.replan_reason = ""
@@ -96,6 +99,7 @@ def apply_result(
     updated = run.model_copy(deep=True)
     updated.tokens += outcome.tokens + (gate.tokens if gate is not None else 0)
     milestone = updated.milestones[milestone_id]
+    milestone.tainted |= outcome.tainted
     retry_status = (
         MilestoneStatus.PENDING if milestone.attempts < max_attempts else MilestoneStatus.FAILED
     )
@@ -107,6 +111,7 @@ def apply_result(
             milestone.status = MilestoneStatus.PASSED
             milestone.feedback = ""
             milestone.carryover.clear()
+            milestone.carried_artifacts.clear()
         else:
             milestone.status = retry_status
             milestone.feedback = gate.feedback
@@ -161,23 +166,46 @@ def settle(run: RunState, *, max_replans: int) -> RunState:
     return updated
 
 
-def decide(run: RunState, record: ApprovalRecord, note: str) -> RunState:
+def _awaiting(run: RunState, action_id: str) -> str:
     _require_run_status(run, RunStatus.PAUSED)
-    milestone_id = next(
-        (
-            mid
-            for mid, m in run.milestones.items()
-            if m.status == MilestoneStatus.AWAITING_APPROVAL
-            and m.pending is not None
-            and m.pending.action_id == record.action_id
-        ),
-        None,
-    )
-    if milestone_id is None:
-        raise IllegalTransition(f"no pending action with ID {record.action_id!r}")
+    for mid, milestone in run.milestones.items():
+        if (
+            milestone.status == MilestoneStatus.AWAITING_APPROVAL
+            and milestone.pending is not None
+            and milestone.pending.action_id == action_id
+        ):
+            return mid
+    raise IllegalTransition(f"no pending action with ID {action_id!r}")
 
+
+def add_approval(run: RunState, record: ApprovalRecord) -> RunState:
+    """Record one of several required approvals. The action stays pending."""
+    milestone_id = _awaiting(run, record.action_id)
+    updated = run.model_copy(deep=True)
+    pending = updated.milestones[milestone_id].pending
+    if pending is None:
+        raise IllegalTransition(f"no pending action with ID {record.action_id!r}")
+    pending.approvals.append(record.model_copy(deep=True))
+    return updated
+
+
+def attach_result(
+    run: RunState, action_id: str, *, artifacts: list[ArtifactRef], tainted: bool
+) -> RunState:
+    """Give the next attempt the stored output of an approved action, and its taint."""
+    updated = run.model_copy(deep=True)
+    milestone = updated.milestones[_awaiting(run, action_id)]
+    milestone.carried_artifacts.extend(artifacts)
+    milestone.tainted |= tainted
+    return updated
+
+
+def decide(run: RunState, record: ApprovalRecord, note: str) -> RunState:
+    milestone_id = _awaiting(run, record.action_id)
     updated = run.model_copy(deep=True)
     milestone = updated.milestones[milestone_id]
+    if milestone.pending is not None:
+        updated.approvals.extend(milestone.pending.approvals)
     milestone.pending = None
     milestone.carryover.append(note)
     milestone.status = MilestoneStatus.PENDING

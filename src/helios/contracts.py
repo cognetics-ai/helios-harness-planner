@@ -72,25 +72,41 @@ class ToolCallRecord(Record):
     duration_ms: int
 
 
-class PendingAction(Record):
-    action_id: str
-    milestone_id: str
-    tool: str
-    args: dict[str, Any]
-    reason: str
+class Actor(Record):
+    """Who sent a command. Roles come from the host's authentication, never from message text."""
+
+    id: str
+    roles: list[str] = Field(default_factory=list)
+    tenant_id: str | None = None
 
 
 class ApprovalRecord(Record):
     action_id: str
     tool: str
     args_sha256: str
-    decision: Literal["approved", "denied"]
+    decision: Literal["approved", "denied", "expired"]
     actor: str
+    decided_at: float = 0.0
+    result: Literal["ok", "error", "unknown"] | None = None
+
+
+class PendingAction(Record):
+    action_id: str
+    milestone_id: str
+    tool: str
+    args: dict[str, Any]
+    reason: str
+    requested_by: str = ""
+    created_at: float = 0.0
+    expires_at: float | None = None
+    tool_version: str = ""
+    approvals: list[ApprovalRecord] = Field(default_factory=list)
 
 
 class HistoryEntry(Record):
     goal: str
     answer: str
+    tainted: bool = False
 
 
 class OutcomeStatus(StrEnum):
@@ -135,7 +151,10 @@ class MilestoneState(Record):
     attempts: int = 0
     feedback: str = ""
     carryover: list[str] = Field(default_factory=list)
+    carried_artifacts: list[ArtifactRef] = Field(default_factory=list)
     pending: PendingAction | None = None
+    # Sticky: a later attempt works from what a tainted one left behind.
+    tainted: bool = False
 
 
 class RunStatus(StrEnum):
@@ -151,6 +170,8 @@ class RunState(Record):
     schema_version: Literal[1] = 1
     run_id: str
     goal: str
+    requested_by: str = ""
+    tenant_id: str | None = None
     status: RunStatus = RunStatus.PLANNING
     milestones: dict[str, MilestoneState] = Field(default_factory=dict)
     retired_ids: list[str] = Field(default_factory=list)
@@ -161,9 +182,14 @@ class RunState(Record):
     approvals: list[ApprovalRecord] = Field(default_factory=list)
     final_answer: str = ""
     failure: str = ""
+    # The plan was written by a planner that had read untrusted text.
+    plan_tainted: bool = False
+    flags: list[str] = Field(default_factory=list)
 
 
 class Command(Record):
     kind: Literal["start", "resume", "approve", "deny", "cancel"]
     action_id: str | None = None
     actor: str = "user"
+    roles: list[str] = Field(default_factory=list)
+    tenant_id: str | None = None

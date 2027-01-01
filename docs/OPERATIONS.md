@@ -18,6 +18,11 @@ registry.
 | `HELIOS_MILESTONE_TIMEOUT_S`, `HELIOS_TOOL_TIMEOUT_S`, `HELIOS_MODEL_TIMEOUT_S`, `HELIOS_MODEL_RETRIES` | Attempt, tool and provider timeouts and provider retries. Set tool retries on each `ToolSpec`. |
 | `HELIOS_MAX_OBSERVATION_CHARS`, `HELIOS_MAX_SUMMARY_CHARS`, `HELIOS_MAX_HISTORY` | Limits for observations, summaries and retained history. Set history to `0` to disable retention. |
 
+| `HELIOS_ENV` | `prod` by default. `dev` lets one local person approve their own requests. |
+| `HELIOS_APPROVAL_TTL_S`, `HELIOS_APPROVAL_ROLES`, `HELIOS_WRITE_APPROVALS`, `HELIOS_IRREVERSIBLE_APPROVALS`, `HELIOS_FOUR_EYES` | Who may approve what, how many people it takes and how long a request stays valid. |
+| `HELIOS_AUDIT_PATH` | The JSONL audit log that the CLI writes. Pass any `AuditSink` to `HarnessService`. |
+| `HELIOS_MAX_GOAL_CHARS`, `HELIOS_GUARDRAIL_MODEL`, `HELIOS_GUARDRAIL_MODEL_ENABLED`, `HELIOS_REDACT_RESULTS` | Input and output guardrails. |
+
 See [the configuration module](../src/helios/config.py) for defaults and bounds.
 
 ## Sessions and artifacts
@@ -65,7 +70,10 @@ async def run_goal(registry: ToolRegistry, user_id: str, session_id: str, goal: 
             print(event.type)
 ```
 
-Use the caller's authenticated identity for `actor` on approve and deny. Serialize commands per
+Pass an `Authenticator` to `HarnessService`. It turns the credential given as `actor` into a verified id,
+roles and tenant. Without one, production mode refuses every approval. Never let a client set ADK's
+`state_delta` directly: it carries the harness command. Check the audit log with
+`helios audit-verify PATH`, and store its last hash somewhere the writer cannot change. Serialize commands per
 session. For side-effecting tools, use the provided idempotency key to deduplicate requests in the
 downstream system. A crash between the call and its commit can cause another delivery with the
 same key.

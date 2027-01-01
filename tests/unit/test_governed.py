@@ -62,10 +62,11 @@ async def test_happy_path_labels_untrusted_data(store: ArtifactStore, untrusted:
 
     reply = await _invoke(tool, query="draft")
 
+    data = {"value": "draft", "key": action_id("r1", "m1", "read_report", {"query": "draft"})}
     assert reply == {
         "status": "ok",
         "untrusted": untrusted,
-        "data": {"value": "draft", "key": action_id("r1", "m1", "read_report", {"query": "draft"})},
+        "data": f"<untrusted>\n{json.dumps(data)}\n</untrusted>" if untrusted else data,
     }
     assert guard.tainted is untrusted
 

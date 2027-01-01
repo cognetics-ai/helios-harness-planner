@@ -13,6 +13,7 @@ from litellm import ModelResponse
 
 from helios.config import HarnessConfig
 from helios.contracts import MilestoneStatus, RunStatus
+from helios.errors import ToolArgumentError
 from helios.models import Role, default_router
 from helios.service import SessionBusy
 from helios.tools import execution
@@ -51,7 +52,7 @@ async def _tool_error(monkeypatch: pytest.MonkeyPatch, _tmp_path: Path, *, trans
         calls.append(topic)
         if transient:
             raise TimeoutError("source timed out")
-        raise ValueError("invalid topic")
+        raise ToolArgumentError("invalid topic")
 
     async def backoff(delay: float) -> None:
         backoffs.append(delay)

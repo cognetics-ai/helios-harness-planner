@@ -14,6 +14,7 @@ from google.adk.sessions import BaseSessionService, InMemorySessionService, Sess
 from google.genai import types
 from pydantic import PrivateAttr
 
+from helios.approvals import ApprovalPolicy, DevelopmentPolicy
 from helios.config import HarnessConfig
 from helios.models import Role
 from helios.orchestrator import Orchestrator
@@ -67,6 +68,7 @@ class Harness:
         registry: ToolRegistry | None = None,
         config: HarnessConfig | None = None,
         session_id: str = "session",
+        policy: ApprovalPolicy | None = None,
     ) -> None:
         self.planner = ScriptedLlm(*planner)
         self.verifier = ScriptedLlm(*verifier)
@@ -86,6 +88,8 @@ class Harness:
             config=config if config is not None else HarnessConfig(),
             registry=registry if registry is not None else ToolRegistry(),
             router=self.route,
+            # One approver unless a test is about the policy itself.
+            policy=policy if policy is not None else DevelopmentPolicy(),
         )
 
     def route(self, role: Role, attempt: int) -> BaseLlm:

@@ -15,10 +15,12 @@ def clear_helios_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_defaults_match_spec() -> None:
     assert HarnessConfig().model_dump() == {
+        "env": "prod",
         "planner_model": "openai/gpt-6.2-sol",
         "verifier_model": "openai/gpt-6.2-sol",
         "synthesizer_model": "openai/gpt-6.2-sol",
         "worker_models": ("openai/gpt-6-luna", "openai/gpt-6.2-sol"),
+        "guardrail_model": "openai/gpt-6-luna",
         "max_iterations": 5,
         "max_tool_calls": 5,
         "max_identical_calls": 2,
@@ -36,6 +38,15 @@ def test_defaults_match_spec() -> None:
         "max_observation_chars": 8000,
         "max_summary_chars": 2000,
         "max_history": 5,
+        "approval_ttl_s": 86400,
+        "approval_roles": {"approver": {"effects": ("write", "irreversible"), "tools": ("*",)}},
+        "write_approvals": 1,
+        "irreversible_approvals": 2,
+        "four_eyes": True,
+        "audit_path": None,
+        "max_goal_chars": 20000,
+        "guardrail_model_enabled": False,
+        "redact_results": ("credential", "financial"),
     }
 
 

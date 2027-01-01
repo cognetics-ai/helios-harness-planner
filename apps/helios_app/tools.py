@@ -6,6 +6,7 @@ import ast
 import operator
 from collections.abc import Callable
 
+from helios.errors import ToolArgumentError
 from helios.tools.execution import idempotency_key
 from helios.tools.registry import Effect, ToolRegistry, ToolSpec
 
@@ -45,7 +46,7 @@ async def calculate(expression: str) -> float:
             return _OPS[type(node.op)](value(node.left), value(node.right))
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             return -value(node.operand)
-        raise ValueError("only numbers, + - * / and parentheses are allowed")
+        raise ToolArgumentError("only numbers, + - * / and parentheses are allowed")
 
     return value(ast.parse(expression, mode="eval").body)
 

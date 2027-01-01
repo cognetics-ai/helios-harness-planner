@@ -4,8 +4,11 @@ import asyncio
 import json
 from contextvars import ContextVar
 from hashlib import sha256
+from random import uniform
 from typing import Any
 
+from helios.errors import ToolArgumentError
+from helios.redaction import redact
 from helios.tools.registry import ToolSpec
 
 _idempotency_key: ContextVar[str] = ContextVar("helios_idempotency_key")
@@ -41,7 +44,7 @@ async def execute(
             try:
                 async with asyncio.timeout(timeout_s):
                     data = await spec.fn(**args)
-            except (TypeError, ValueError):
+            except (TypeError, ToolArgumentError):
                 raise
             except Exception:
                 if retries_left <= 0:
@@ -50,9 +53,10 @@ async def execute(
                 return {"status": "ok", "data": data}
 
             retries_left -= 1
-            await asyncio.sleep(delay)
+            # Jitter keeps parallel workers from retrying in step.
+            await asyncio.sleep(uniform(delay / 2, delay))  # noqa: S311
             delay = min(delay * 2, 5)
     except Exception as exc:
-        return {"status": "error", "error": f"{type(exc).__name__}: {exc}"[:500]}
+        return {"status": "error", "error": redact(f"{type(exc).__name__}: {exc}")[:500]}
     finally:
         _idempotency_key.reset(token)

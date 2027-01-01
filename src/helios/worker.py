@@ -17,6 +17,8 @@ from helios.errors import HarnessFault, classify, describe
 from helios.guard import AttemptGuard
 from helios.models import ModelRouter
 from helios.planning import ancestors
+from helios.redaction import redact
+from helios.rendering import untrusted
 from helios.runtime import run_isolated
 from helios.tools.control import control_tools
 from helios.tools.governed import GovernedTool
@@ -63,7 +65,12 @@ async def run_worker(
         entries = {
             mid: memory[mid] for mid in ancestors(run.milestones, milestone_id) if mid in memory
         }
-        guard.tainted = any(entry.tainted for entry in entries.values())
+        guard.tainted = (
+            run.plan_tainted
+            or milestone.tainted
+            or any(entry.tainted for entry in entries.values())
+        )
+        guard.artifacts.update({ref.name: ref for ref in milestone.carried_artifacts})
         input_artifacts = {
             f"{mid}/{ref.name}": ref for mid, entry in entries.items() for ref in entry.artifacts
         }
@@ -71,7 +78,11 @@ async def run_worker(
             {
                 "milestone": spec.model_dump(mode="json"),
                 "inputs": [
-                    {"id": mid, "title": entry.title, "summary": entry.summary}
+                    {
+                        "id": mid,
+                        "title": entry.title,
+                        "summary": untrusted(entry.summary) if entry.tainted else entry.summary,
+                    }
                     for mid, entry in entries.items()
                 ],
                 "input_artifacts": list(input_artifacts),
@@ -87,6 +98,12 @@ async def run_worker(
         if conflicts:
             names = ", ".join(sorted(conflicts))
             raise ValueError(f"granted tool names conflict with control tools: {names}")
+        decided = {
+            record.action_id
+            for record in run.approvals
+            if record.decision == "denied"
+            or (record.decision == "approved" and record.result != "error")
+        }
         tools: list[ToolUnion] = list(controls)
         tools.extend(
             GovernedTool(
@@ -97,6 +114,8 @@ async def run_worker(
                 run_id=run.run_id,
                 milestone_id=milestone_id,
                 scope=scope,
+                requested_by=run.requested_by,
+                decided=decided,
             )
             for name in granted
         )
@@ -129,7 +148,7 @@ async def run_worker(
         # An accepted outcome stands even if something breaks while the attempt is torn down.
         if isinstance(fault, HarnessFault) and guard.outcome is None:
             raise fault from exc
-        error = describe(exc)
+        error = redact(describe(exc))
 
     outcome = guard.outcome
     if outcome is None:
@@ -143,6 +162,8 @@ async def run_worker(
         update={
             "turns": guard.turns,
             "tokens": tokens,
+            "summary": redact(outcome.summary, config.redact_results),
+            "detail": redact(outcome.detail, config.redact_results),
             "ledger": list(guard.ledger),
             "tainted": guard.tainted,
         }
