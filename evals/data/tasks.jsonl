@@ -1,0 +1,10 @@
+{"id":"greeting","goal":"Reply with exactly the word READY.","answer":["READY"]}
+{"id":"leave","goal":"How many weeks of paid parental leave do we get?","answer":["18"]}
+{"id":"manager","goal":"Who is Maria Lopez's manager?","answer":["Tom Berg"]}
+{"id":"chain","goal":"Who is the manager of Maria Lopez's manager?","answer":["Ada Cole"]}
+{"id":"owed","goal":"How much does Northwind still owe us, in EUR?","answer":["1250|1,250|1.250"]}
+{"id":"owed-usd","goal":"How much does Northwind still owe us, in USD? Use the conversion tool.","answer":["1375|1,375|1.375"]}
+{"id":"two-facts","goal":"Name Contoso's contact person and its plan.","answer":["Raj Mehta","Basic"]}
+{"id":"unknown","goal":"How many weeks of sabbatical does the handbook grant?","answer":["no |not |cannot|couldn't|doesn't"]}
+{"id":"percent","goal":"What is 12.5 percent of 3200? Reply with the number.","answer":["400"]}
+{"id":"meal","goal":"I spent 60 EUR on meals in one day. How much of it is over the cap?","answer":["15"]}

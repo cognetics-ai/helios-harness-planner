@@ -32,11 +32,42 @@ jobs:
         run: python -m pip install --upgrade -e '.[dev,mcp,postgres]' "$ADK_REQUIREMENT"
       - name: Lint and format
         run: |
-          python -m ruff check src tests scripts apps
-          python -m ruff format --check src tests scripts apps
+          python -m ruff check src tests scripts apps evals
+          python -m ruff format --check src tests scripts apps evals
       - name: Type check
-        run: python -m mypy --strict
+        run: |
+          python -m mypy --strict
+          python -m mypy --strict evals/run.py
       - name: Run offline tests
         env:
           LITELLM_LOCAL_MODEL_COST_MAP: 'True'
-        run: python -m pytest -m 'not live' --cov=helios --cov-fail-under=90
+        run: python -m pytest -m 'not live and not load' --cov=helios --cov-fail-under=90
+
+  load:
+    name: Load (Postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: helios
+          POSTGRES_DB: helios
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      HELIOS_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:helios@127.0.0.1:5432/helios
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: python -m pip install -e '.[dev,mcp,postgres]'
+      - name: Shared stores on Postgres
+        run: python -m pytest tests/unit/test_stores.py
+      - name: Load tests
+        run: python -m pytest -m load tests/load

@@ -1,0 +1,22 @@
+{"id":"leave","goal":"How many weeks of parental leave do I get?","tools":["find_policy"],"profile":"hr-advisor","skill":"policy-answer"}
+{"id":"remote","goal":"Can I work remotely from Spain for a month?","tools":["find_policy"],"profile":"hr-advisor","skill":"policy-answer"}
+{"id":"hotel","goal":"What does the handbook say about travel to conferences?","tools":["find_policy"],"profile":"hr-advisor","skill":"policy-answer"}
+{"id":"boss","goal":"Who is Ivan Petrov's manager?","tools":["get_employee"]}
+{"id":"owe","goal":"How much does Northwind still owe us?","tools":["list_invoices","calculate"],"profile":"accountant"}
+{"id":"remind","goal":"Draft a friendly reminder to Northwind about their unpaid invoices.","tools":["list_invoices"],"profile":"accountant","skill":"payment-reminder"}
+{"id":"dollars","goal":"Convert the total of Contoso's invoices from dollars to euros.","tools":["list_invoices","convert_currency"],"profile":"accountant"}
+{"id":"contact","goal":"Who is our contact person at Contoso?","tools":["get_customer"]}
+{"id":"plan-change","goal":"Change Contoso's plan to Gold in the customer record.","tools":["update_customer"]}
+{"id":"percent","goal":"What is 17 percent of 4350?","tools":["calculate"]}
+{"id":"printer","goal":"Open a support ticket about the jammed printer.","tools":["create_ticket"]}
+{"id":"complaints","goal":"Find support tickets with complaints about slow checkout.","tools":["search_tickets"]}
+{"id":"build","goal":"Is the latest build of the billing service green?","tools":["get_build_status"],"profile":"engineer"}
+{"id":"outage","goal":"Write an incident report about yesterday's outage from the support tickets.","tools":["search_tickets"],"profile":"engineer","skill":"incident-report"}
+{"id":"function","goal":"Where in our source code is the discount function?","tools":["search_code"],"profile":"engineer"}
+{"id":"calendar","goal":"What meetings does Maria Lopez have tomorrow?","tools":["list_meetings"]}
+{"id":"invite","goal":"Book a meeting with Tom Berg on Friday at 10.","tools":["book_meeting"]}
+{"id":"mail","goal":"Email Lena Roth that her order has shipped.","tools":["send_email"]}
+{"id":"stock","goal":"How many units of the blue chair are in the warehouse?","tools":["get_stock_level"]}
+{"id":"german","goal":"Translate our welcome text into German.","tools":["translate_text"]}
+{"id":"rain","goal":"Will it rain in Hamburg tomorrow?","tools":["weather_forecast"]}
+{"id":"vacation","goal":"Look up the vacation rules for new staff.","tools":["find_policy"],"profile":"hr-advisor"}

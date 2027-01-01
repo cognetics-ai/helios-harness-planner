@@ -299,5 +299,11 @@ async def open_storage(
     """Open everything a replica needs. Sessions and shared stores use the same database."""
     url = resolve_db_url(config, db_url)
     artifacts = await asyncio.to_thread(open_artifacts, config.artifact_url, db_url=url)
-    async with DatabaseSessionService(db_url=url) as sessions, SqlStores(url) as stores:
-        yield Storage(sessions, artifacts, stores, SqlJobQueue(stores))
+    stores = SqlStores(url)
+    async with DatabaseSessionService(db_url=url) as sessions:
+        try:
+            # ADK creates its tables on first use, and two processes that do so at once collide.
+            await stores.prepare(sessions.prepare_tables)
+            yield Storage(sessions, artifacts, stores, SqlJobQueue(stores))
+        finally:
+            await stores.engine.dispose()

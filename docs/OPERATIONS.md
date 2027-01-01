@@ -196,6 +196,23 @@ available to that account.
 python -m pytest tests/live -m live -rs -s
 ```
 
+[`evals/`](../evals/README.md) measures quality and resistance to attacks, and compares it with a baseline:
+
+```bash
+python -m evals.run --repeat 3
+```
+
+The `Evals` workflow runs it every night when the `OPENAI_API_KEY` secret is set. Record a baseline with `--record` before
+the first release and again whenever you change a model. Until then the live metrics have nothing to be compared with.
+
+Load tests need a Postgres user that may create databases:
+
+```bash
+HELIOS_TEST_POSTGRES_URL=postgresql+asyncpg://USER:PASSWORD@HOST/DB python -m pytest -m load tests/load
+```
+
+`HELIOS_LOAD_RUNS` and `HELIOS_LOAD_SECONDS` make them larger and longer.
+
 Record the model IDs, ADK version, pass rate, token count, replans and attempt and run budget
 exhaustions in the pull request. CI runs the offline suite on Python 3.11 and 3.13 with both ADK
 2.10.0 and the newest supported ADK release. It enforces 90% line coverage.
