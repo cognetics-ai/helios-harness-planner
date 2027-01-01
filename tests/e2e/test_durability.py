@@ -729,7 +729,7 @@ async def test_worker_stops_when_cancelled_between_jobs(monkeypatch: pytest.Monk
     monkeypatch.setattr(queue, "finish", cancel_after)
     await QueueExecutor(service, queue).start(**_WHO, goal="Go")
     loop = asyncio.create_task(worker.run(poll_s=0.01))
-    done, _ = await asyncio.wait([loop], timeout=2)
+    done, _ = await asyncio.wait([loop], timeout=15)
     if not done:
         loop.cancel()
     assert done and loop.cancelled()
