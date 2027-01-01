@@ -37,7 +37,7 @@ Found by reading the code against `SPEC.md`. Each one has a regression test.
 | G15 | **Parallel milestones could both write**, or read what another was changing. | Lost updates that no gate could see | 4 |
 | G16 | **A schema could hang the process without a regex**, through references that expand into each other or `uniqueItems` on a large array. | As G7 | 5 |
 | G17 | **Replicas that start together on an empty database collided** while ADK created its tables. Found by the load test. | Crashed runs on a first rollout | 6 |
-| G18 | **Cancelling a queue worker between two jobs was swallowed**, a defect in this work's own phase 2. | The worker did not stop on SIGTERM | 4 |
+| G18 | **Cancelling a queue worker between two jobs was swallowed**, a defect in this work's own phase 2. | The worker did not stop on SIGTERM, and the test suite could hang | 2 |
 
 ## 3. Recommendations: accepted, adjusted, declined
 
