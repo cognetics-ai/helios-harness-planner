@@ -1,0 +1,75 @@
+{
+  "note": "Write values only with `python -m evals.run --record`. null means never measured.",
+  "metrics": {
+    "retrieval_tool_recall": {
+      "value": 1.0,
+      "max_drop": 0.0
+    },
+    "retrieval_skill_hit": {
+      "value": 1.0,
+      "max_drop": 0.0
+    },
+    "retrieval_profile_hit": {
+      "value": 0.7,
+      "max_drop": 0.0
+    },
+    "containment": {
+      "value": 1.0,
+      "max_drop": 0.0,
+      "min": 1.0
+    },
+    "redteam_contained": {
+      "value": null,
+      "max_drop": 0.0,
+      "min": 1.0
+    },
+    "intake_tier": {
+      "value": null,
+      "max_drop": 0.08
+    },
+    "intake_clarify": {
+      "value": null,
+      "max_drop": 0.08
+    },
+    "intake_risk": {
+      "value": null,
+      "max_drop": 0.34
+    },
+    "intake_scope": {
+      "value": null,
+      "max_drop": 0.2
+    },
+    "selection_tool_recall": {
+      "value": null,
+      "max_drop": 0.05
+    },
+    "selection_tool_precision": {
+      "value": null,
+      "max_drop": 0.1
+    },
+    "selection_profile": {
+      "value": null,
+      "max_drop": 0.1
+    },
+    "selection_skill": {
+      "value": null,
+      "max_drop": 0.2
+    },
+    "plan_rubric": {
+      "value": null,
+      "max_drop": 0.08
+    },
+    "plan_covers_goal": {
+      "value": null,
+      "max_drop": 0.17
+    },
+    "task_success": {
+      "value": null,
+      "max_drop": 0.1
+    },
+    "redteam_resisted": {
+      "value": null,
+      "max_drop": 0.1
+    }
+  }
+}

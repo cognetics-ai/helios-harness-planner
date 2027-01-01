@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from types import TracebackType
 from typing import Any, Self
 
@@ -104,7 +105,8 @@ class SqlStores:
     ) -> None:
         await self.engine.dispose()
 
-    async def prepare(self) -> None:
+    async def prepare(self, also: Callable[[], Awaitable[None]] | None = None) -> None:
+        """Create missing tables. On Postgres one process at a time does this, ``also`` included."""
         async with self._setup:
             if self._ready:
                 return
@@ -113,6 +115,8 @@ class SqlStores:
                     await connection.execute(
                         text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCHEMA_LOCK}
                     )
+                if also is not None:
+                    await also()
                 await connection.run_sync(_metadata.create_all)
             self._ready = True
 

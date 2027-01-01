@@ -19,7 +19,9 @@ The build kit that produced it (`TASKS.md`, `prompts/`, `scripts/`) is kept so t
 | [`scripts/gate.py`](scripts/gate.py) | Pass or fail for a task: scope, required tests, full suite, ruff, mypy |
 | [`scripts/run_pipeline.sh`](scripts/run_pipeline.sh) | Optional: runs every task unattended |
 | [`tests/contract/`](tests/contract/) | 21 passing tests that pin down how ADK really behaves |
-| [`apps/helios_app/`](apps/helios_app/) | Demo tools and the ADK entry point |
+| [`apps/helios_app/`](apps/helios_app/) | Demo tools, skills and profiles, and the ADK entry point |
+| [`evals/`](evals/README.md) | Golden cases, attacks and the regression check |
+| [`docs/OPERATIONS.md`](docs/OPERATIONS.md) | How to configure, monitor and repair a deployment |
 
 ## Set up once
 
@@ -31,7 +33,7 @@ cd helios-harness-planner
 git switch -c build/helios
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest          # expect: 21 passed
+python -m pytest          # everything offline; live, load and HR RAG tests are skipped
 ```
 
 Install before you start the agent, because Codex's sandbox has no network by default. Start the agent
@@ -102,6 +104,40 @@ adk web apps              # browser UI; approve actions by typing /approve <id>
 
 To use your own tools, write async functions, declare each one's effect in a `ToolRegistry`, and pass that
 to `build_app`. `apps/helios_app/tools.py` shows all the parts.
+
+## Deploy to production
+
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md) has the details. This is the minimum.
+
+```bash
+pip install 'helios-harness[postgres,mcp]'      # from a checkout: pip install '.[postgres,mcp]'
+```
+
+| Part | What to set up |
+|---|---|
+| **Postgres** | Sessions, leases, the queue, cancel requests and quotas share one database. Helios creates its tables. |
+| **Object storage** | A private S3 or GCS bucket for artifacts. S3 uses `boto3`; GCS needs `google-cloud-storage`. |
+| **Identity** | Give `HarnessService` an `Authenticator` that turns a token into an id, roles and a tenant. Without one, production refuses every approval. |
+| **Audit sink** | Give `HarnessService` an `AuditSink` that stores entries durably where the harness cannot edit them. An approved action does not run if its entry cannot be written. |
+| **Sweeper** | Always run `helios sweeper --tools MODULE:FACTORY`. It resumes runs whose process died. |
+| **Workers** | For long runs, set `HELIOS_EXECUTOR=queue` and run `helios worker --tools MODULE:FACTORY` on as many replicas as you need. |
+| **Cleanup** | Run `helios cleanup --tools MODULE:FACTORY` daily. |
+| **OpenTelemetry** | Install an SDK and an exporter in each process. Helios uses the global providers and emits nothing without them. |
+
+| Variable | Value |
+|---|---|
+| `OPENAI_API_KEY`, or your provider's key | required |
+| `HELIOS_DB_URL` | required: `postgresql+asyncpg://USER:PASSWORD@HOST/DB` |
+| `HELIOS_ARTIFACT_URL` | required: `s3://BUCKET/PREFIX` or `gs://BUCKET` |
+| `HELIOS_ENV` | leave at `prod` |
+| `HELIOS_APPROVAL_ROLES` | which roles may approve what, if the default (see `.env.example`) does not match your identity provider |
+| `HELIOS_MAX_RUN_COST_USD`, `HELIOS_MODEL_PRICES` | recommended: a dollar limit for each run |
+| `HELIOS_TENANT_DAILY_TOKENS` or `HELIOS_TENANT_DAILY_COST_USD` | recommended with several tenants |
+| `HELIOS_SCOPE_DESCRIPTION` | recommended: turns away requests the deployment is not for |
+| `HELIOS_CAPABILITIES_DIR` | optional: skills, profiles and MCP servers |
+| `HELIOS_LOG_JSON` | `true` for a log collector |
+
+Before the first release, run the live evaluation and record its baseline: `python -m evals.run --repeat 3 --record`.
 
 ## Models
 
