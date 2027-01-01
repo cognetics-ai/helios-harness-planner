@@ -1,30 +1,31 @@
-"""Start or resume a Helios run from the terminal."""
+"""Start and operate Helios runs from the terminal."""
 
 import argparse
 import asyncio
 import json
 import os
+import signal
 import sys
-from collections.abc import Sequence
-from contextlib import aclosing
+import time
+from collections.abc import AsyncGenerator, Coroutine, Sequence
+from contextlib import aclosing, suppress
 from getpass import getuser
 from importlib import import_module
-from pathlib import Path
-from typing import cast
-
-from google.adk.artifacts.file_artifact_service import FileArtifactService
-from google.adk.sessions.database_session_service import DatabaseSessionService
-from sqlalchemy.engine import make_url
+from typing import Any, cast
 
 from helios.app import build_app
 from helios.audit import JsonlAuditSink, verify_audit_log
 from helios.config import HarnessConfig
 from helios.contracts import PendingAction, RunStatus
-from helios.service import Authenticator, HarnessService
+from helios.executor import QueueExecutor, QueueWorker
+from helios.logging import configure_logging
+from helios.service import Authenticator, HarnessEvent, HarnessService
+from helios.storage import Storage, open_storage
+from helios.sweeper import Sweeper, delete_old_artifacts
 from helios.tools.registry import ToolRegistry
 
 WAITING = 3  # exit code: paused until someone else approves
-_DEFAULT_DB = "sqlite+aiosqlite:///helios.db"
+_USER_COMMANDS = ("run", "resume", "approve", "deny", "cancel", "status")
 
 
 def _call_factory(option: str, spec: str) -> object:
@@ -44,22 +45,6 @@ def _load_registry(spec: str) -> ToolRegistry:
     return registry
 
 
-def _artifact_directory(db_url: str) -> Path:
-    url = make_url(db_url)
-    database = url.database
-    if url.query.get("uri") in ("true", "1") and database is not None:
-        database = database.removeprefix("file:")
-    if (
-        url.get_backend_name() != "sqlite"
-        or not database
-        or database == ":memory:"
-        or url.query.get("mode") == "memory"
-    ):
-        raise ValueError("--db must name a file-backed SQLite database for persistent artifacts")
-    path = Path(database)
-    return path.with_name(f"{path.name}.artifacts")
-
-
 async def _identify(
     args: argparse.Namespace, config: HarnessConfig
 ) -> tuple[str, str, Authenticator | None]:
@@ -76,90 +61,220 @@ async def _identify(
     return (await authenticator(credential)).id, credential, authenticator
 
 
+def _build_service(
+    args: argparse.Namespace,
+    config: HarnessConfig,
+    storage: Storage,
+    authenticator: Authenticator | None = None,
+) -> HarnessService:
+    app = build_app(
+        registry=_load_registry(args.tools),
+        config=config,
+        signals=storage.stores,
+        quota=storage.stores,
+    )
+    return HarnessService(
+        app,
+        session_service=storage.sessions,
+        artifact_service=storage.artifacts,
+        authenticator=authenticator,
+        audit=JsonlAuditSink(config.audit_path) if config.audit_path else None,
+        signals=storage.stores,
+        index=storage.stores,
+    )
+
+
+async def _user_command(args: argparse.Namespace, config: HarnessConfig, storage: Storage) -> int:
+    caller, credential, authenticator = await _identify(args, config)
+    service = _build_service(args, config, storage, authenticator)
+    user_id: str = args.owner or caller
+    session_id: str = args.session
+
+    if args.command == "status":
+        run = await service.state(user_id=user_id, session_id=session_id)
+        if run is None:
+            print("no run in this session")
+            return 1
+        print(f"{run.status.value} {run.run_id}")
+        for mid, milestone in run.milestones.items():
+            print(f"{mid}: {milestone.status.value}")
+            if milestone.pending is not None:
+                print(f"waiting for approval: {milestone.pending.action_id}")
+        if text := run.final_answer or run.failure:
+            print(text)
+        return 0
+
+    if config.executor == "queue" and args.command != "cancel":
+        queue = QueueExecutor(service, storage.queue)
+        if args.command == "run":
+            job = await queue.start(
+                user_id=user_id, session_id=session_id, goal=args.goal, actor=credential
+            )
+        elif args.command == "resume":
+            job = await queue.resume(user_id=user_id, session_id=session_id)
+        else:
+            job = await (queue.approve if args.command == "approve" else queue.deny)(
+                user_id=user_id, session_id=session_id, action_id=args.action, actor=credential
+            )
+        print(f"queued {job}")
+        return 0
+
+    if args.command == "run":
+        # In development the owner and the caller are the same person.
+        identity = {"actor": credential} if authenticator is not None else {}
+        stream = service.start(user_id=user_id, session_id=session_id, goal=args.goal, **identity)
+    elif args.command in ("approve", "deny"):
+        stream = (service.approve if args.command == "approve" else service.deny)(
+            user_id=user_id, session_id=session_id, action_id=args.action, actor=credential
+        )
+    elif args.command == "cancel":
+        stream = service.cancel(user_id=user_id, session_id=session_id)
+    else:
+        stream = service.resume(user_id=user_id, session_id=session_id, force=args.force)
+    return await _follow(service, stream, config, user_id, session_id, credential)
+
+
+async def _follow(
+    service: HarnessService,
+    stream: AsyncGenerator[HarnessEvent, None],
+    config: HarnessConfig,
+    user_id: str,
+    session_id: str,
+    credential: str,
+) -> int:
+    """Print a run's progress and ask about each pending action in development."""
+    while True:
+        last_event = None
+        async with aclosing(stream) as events:
+            async for event in events:
+                print(event.type)
+                if event.text:
+                    print(event.text)
+                last_event = event
+
+        if last_event is None:
+            return 1
+        if last_event.type == "cancel_requested" or last_event.data.get("cancelled"):
+            return 0
+        if last_event.type == "run_finished":
+            return 0 if last_event.status == RunStatus.SUCCEEDED else 1
+        if last_event.type != "approval_required":
+            return 1
+
+        action = PendingAction.model_validate(last_event.data["actions"][0])
+        print(f"Tool {action.tool}")
+        print(json.dumps(action.args, ensure_ascii=False, sort_keys=True))
+        if config.env != "dev":
+            print(f"Waiting for approval: helios approve {action.action_id} --owner {user_id}")
+            return WAITING
+        try:
+            reply = await asyncio.to_thread(input, "Approve? [y/N] ")
+        except EOFError:
+            reply = ""
+        decide = service.approve if reply == "y" else service.deny
+        stream = decide(
+            user_id=user_id, session_id=session_id, action_id=action.action_id, actor=credential
+        )
+
+
+async def _until_stopped(work: Coroutine[Any, Any, None]) -> None:
+    """Run a service loop until SIGINT or SIGTERM. Runs cut short are left to the sweeper."""
+    task = asyncio.create_task(work)
+    loop = asyncio.get_running_loop()
+    for name in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError):
+            loop.add_signal_handler(name, task.cancel)
+    with suppress(asyncio.CancelledError):
+        await task
+
+
+async def _operator_command(
+    args: argparse.Namespace, config: HarnessConfig, storage: Storage
+) -> int:
+    service = _build_service(args, config, storage)
+    if args.command == "cleanup":
+        cutoff = time.time() - config.artifact_retention_days * 86400
+        deleted = await delete_old_artifacts(
+            storage.sessions, storage.artifacts, app_name=service.app_name, older_than=cutoff
+        )
+        await storage.stores.purge(before=cutoff)
+        print(f"deleted {deleted} artifacts")
+        return 0
+
+    if args.command == "worker":
+        worker = QueueWorker(service, storage.queue, claim_s=config.lease_ttl_s)
+        if args.once:
+            return 0 if await worker.run_once() else 1
+        await _until_stopped(worker.run())
+        return 0
+
+    sweeper = Sweeper(
+        service,
+        storage.stores,
+        lease_ttl_s=config.lease_ttl_s,
+        submit=QueueExecutor(service, storage.queue).submit if config.executor == "queue" else None,
+    )
+    if args.once:
+        print(f"resumed {len(await sweeper.sweep())} runs")
+        return 0
+    await _until_stopped(sweeper.run(interval_s=args.interval))
+    return 0
+
+
 async def _run(args: argparse.Namespace) -> int:
     config = HarnessConfig()
-    caller, credential, authenticator = await _identify(args, config)
-    app = build_app(registry=_load_registry(args.tools), config=config)
-    artifacts = await asyncio.to_thread(FileArtifactService, _artifact_directory(args.db))
-    user_id = args.owner or caller
-    async with DatabaseSessionService(db_url=args.db) as sessions:
-        service = HarnessService(
-            app,
-            session_service=sessions,
-            artifact_service=artifacts,
-            authenticator=authenticator,
-            audit=JsonlAuditSink(config.audit_path) if config.audit_path else None,
-        )
-        if args.command == "run":
-            stream = (
-                service.start(user_id=user_id, session_id=args.session, goal=args.goal)
-                if authenticator is None
-                else service.start(
-                    user_id=user_id, session_id=args.session, goal=args.goal, actor=credential
-                )
-            )
-        elif args.command in ("approve", "deny"):
-            stream = (service.approve if args.command == "approve" else service.deny)(
-                user_id=user_id, session_id=args.session, action_id=args.action, actor=credential
-            )
-        else:
-            stream = service.resume(user_id=user_id, session_id=args.session)
+    if config.log_json:
+        configure_logging()
+    async with open_storage(config, db_url=args.db) as storage:
+        if args.command in _USER_COMMANDS:
+            return await _user_command(args, config, storage)
+        return await _operator_command(args, config, storage)
 
-        while True:
-            last_event = None
-            async with aclosing(stream) as events:
-                async for event in events:
-                    print(event.type)
-                    if event.text:
-                        print(event.text)
-                    last_event = event
 
-            if last_event is None:
-                return 1
-            if last_event.type == "run_finished":
-                return 0 if last_event.status == RunStatus.SUCCEEDED else 1
-            if last_event.type != "approval_required":
-                return 1
-
-            action = PendingAction.model_validate(last_event.data["actions"][0])
-            print(f"Tool {action.tool}")
-            print(json.dumps(action.args, ensure_ascii=False, sort_keys=True))
-            if config.env != "dev":
-                print(f"Waiting for approval: helios approve {action.action_id} --owner {user_id}")
-                return WAITING
-            try:
-                reply = await asyncio.to_thread(input, "Approve? [y/N] ")
-            except EOFError:
-                reply = ""
-            decide = service.approve if reply == "y" else service.deny
-            stream = decide(
-                user_id=user_id,
-                session_id=args.session,
-                action_id=action.action_id,
-                actor=credential,
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    added = {
+        name: commands.add_parser(name, help=text)
+        for name, text in {
+            "run": "start a run",
+            "resume": "continue a run that stopped",
+            "approve": "approve a pending action",
+            "deny": "deny a pending action",
+            "cancel": "stop a run, even while it is working",
+            "status": "show a session's run",
+            "worker": "run queued commands (HELIOS_EXECUTOR=queue)",
+            "sweeper": "resume runs whose process died",
+            "cleanup": "delete artifacts past their retention",
+        }.items()
+    }
+    added["run"].add_argument("goal")
+    added["resume"].add_argument(
+        "--force", action="store_true", help="take the run from a process you know is dead"
+    )
+    for name in ("approve", "deny"):
+        added[name].add_argument("action", metavar="ACTION_ID")
+    for name in ("worker", "sweeper"):
+        added[name].add_argument("--once", action="store_true", help="do one round and exit")
+    added["sweeper"].add_argument("--interval", type=float, default=30.0, metavar="SECONDS")
+    for name, command in added.items():
+        command.add_argument("--tools", required=True, metavar="MODULE:FACTORY")
+        command.add_argument("--db", metavar="URL", help="overrides HELIOS_DB_URL")
+        if name in _USER_COMMANDS:
+            command.add_argument("--session", default="default", metavar="ID")
+            command.add_argument(
+                "--auth", metavar="MODULE:FACTORY", help="returns an Authenticator"
             )
+            command.add_argument(
+                "--owner", metavar="USER", help="whose session it is, if not yours"
+            )
+    audit = commands.add_parser("audit-verify", help="check the audit log's hash chain")
+    audit.add_argument("path")
+    return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
-    run = commands.add_parser("run", help="start a run")
-    run.add_argument("goal")
-    resume = commands.add_parser("resume", help="resume a run")
-    approve = commands.add_parser("approve", help="approve a pending action")
-    deny = commands.add_parser("deny", help="deny a pending action")
-    for command in (approve, deny):
-        command.add_argument("action", metavar="ACTION_ID")
-    for command in (run, resume, approve, deny):
-        command.add_argument("--tools", required=True, metavar="MODULE:FACTORY")
-        command.add_argument("--auth", metavar="MODULE:FACTORY", help="returns an Authenticator")
-        command.add_argument("--owner", metavar="USER", help="whose session it is, if not yours")
-        command.add_argument("--session", default="default", metavar="ID")
-        command.add_argument("--db", default=_DEFAULT_DB, metavar="URL")
-    audit = commands.add_parser("audit-verify", help="check the audit log's hash chain")
-    audit.add_argument("path")
-
-    args = parser.parse_args(argv)
+    args = _parser().parse_args(argv)
     try:
         if args.command == "audit-verify":
             count, head = verify_audit_log(args.path)

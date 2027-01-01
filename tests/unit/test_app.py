@@ -1,4 +1,5 @@
 import os
+import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from pathlib import Path
@@ -11,6 +12,7 @@ from helios import app as app_module
 from helios.app import build_app
 from helios.cli import main
 from helios.config import HarnessConfig
+from helios.contracts import Command
 from helios.orchestrator import Orchestrator
 from helios.service import HarnessEvent, HarnessService
 from tests.e2e.test_success import _finish, _milestone, _pass, _plan
@@ -157,3 +159,68 @@ def test_adk_loader_finds_the_app() -> None:
     assert isinstance(app, App)
     assert app.name == "helios_app"
     assert isinstance(app.root_agent, Orchestrator)
+
+
+def test_cli_operates_an_abandoned_run(
+    cli_options: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def stop_early(
+        service: HarnessService, *, user_id: str, session_id: str, goal: str
+    ) -> AsyncGenerator[HarnessEvent, None]:
+        command = Command(kind="start", actor=user_id)
+        async with aclosing(service.execute(user_id, session_id, command, goal)) as events:
+            yield await anext(events)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(HarnessService, "start", stop_early)
+        patched.setattr(app_module, "default_router", lambda config: Harness().route)
+        assert main(["run", "Go", *cli_options]) == 1
+    assert main(["status", *cli_options]) == 0
+    assert "planning" in capsys.readouterr().out
+
+    operator = list(cli_options)
+    index = operator.index("--session")
+    del operator[index : index + 2]
+    assert main(["sweeper", "--once", *operator]) == 0
+    assert "resumed 0 runs" in capsys.readouterr().out, "the lease has not expired yet"
+
+    later = time.time() + 1000
+    monkeypatch.setattr(time, "time", lambda: later)
+    sweeper = Harness(planner=[_plan(direct_answer="Recovered")])
+    monkeypatch.setattr(app_module, "default_router", lambda config: sweeper.route)
+    assert main(["sweeper", "--once", *operator]) == 0
+    assert main(["status", *cli_options]) == 0
+    assert "Recovered" in capsys.readouterr().out
+    assert main(["cleanup", *operator]) == 0
+    assert "deleted 0 artifacts" in capsys.readouterr().out
+
+
+def test_cli_queue_and_cancel(
+    cli_options: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HELIOS_EXECUTOR", "queue")
+    harness = Harness(planner=[_plan(direct_answer="From the worker")])
+    monkeypatch.setattr(app_module, "default_router", lambda config: harness.route)
+    operator = list(cli_options)
+    index = operator.index("--session")
+    del operator[index : index + 2]
+
+    assert main(["status", *cli_options]) == 1
+    assert main(["run", "Go", *cli_options]) == 0
+    assert "queued" in capsys.readouterr().out
+    assert main(["worker", "--once", *operator]) == 0
+    assert main(["worker", "--once", *operator]) == 1, "the queue is empty"
+    assert main(["status", *cli_options]) == 0
+    assert "From the worker" in capsys.readouterr().out
+    assert main(["resume", *cli_options]) == 0
+    assert main(["approve", "x", *cli_options]) == 0
+    assert main(["cancel", *cli_options]) == 1
+    assert "there is no active run" in capsys.readouterr().out
+
+
+def test_cli_needs_a_database_in_production(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("HELIOS_ENV", "prod")
+    assert main(["status", "--tools", "apps.helios_app.tools:demo_registry"]) == 1
+    assert "HELIOS_DB_URL" in capsys.readouterr().err

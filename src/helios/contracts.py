@@ -178,6 +178,7 @@ class RunState(Record):
     replans: int = 0
     replan_reason: str = ""
     tokens: int = 0
+    cost_usd: float = 0.0
     active_seconds: float = 0.0
     approvals: list[ApprovalRecord] = Field(default_factory=list)
     final_answer: str = ""
@@ -185,10 +186,18 @@ class RunState(Record):
     # The plan was written by a planner that had read untrusted text.
     plan_tainted: bool = False
     flags: list[str] = Field(default_factory=list)
+    # An approved call that has started. It stays set if the process dies before the result.
+    executing: ApprovalRecord | None = None
+    recoveries: int = 0
+    command_id: str = ""
 
 
 class Command(Record):
     kind: Literal["start", "resume", "approve", "deny", "cancel"]
+    # The queue job that carries this command, so that a second delivery is recognised.
+    id: str = ""
+    # Set by the sweeper. Nobody asked for this resume, so they are limited.
+    automatic: bool = False
     action_id: str | None = None
     actor: str = "user"
     roles: list[str] = Field(default_factory=list)

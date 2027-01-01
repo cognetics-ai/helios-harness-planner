@@ -129,6 +129,10 @@ def control_tools(
         if name not in expected:
             return {"status": "error", "error": f"artifact {name!r} is not an expected deliverable"}
 
+        size, limit = len(content.encode("utf-8")), guard._config.max_artifact_bytes
+        if size > limit:
+            return {"status": "error", "error": f"artifact is {size} bytes; the limit is {limit}"}
+
         ref = await store.put(scope, name, content)
         previous = written.get(name)
         if previous is None or ref.version > previous.version:
