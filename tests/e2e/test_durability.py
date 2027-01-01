@@ -713,3 +713,23 @@ async def test_sweeper_respects_a_lease_renewed_after_the_index(
     assert lease is not None
     assert await Sweeper(service, world.index, lease_ttl_s=60).sweep() == []
     assert world.index._runs == {ref: lease["expires_at"]}
+
+
+async def test_worker_stops_when_cancelled_between_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    world, queue = World(), MemoryJobQueue()
+    service = world.service(_simple())
+    worker = QueueWorker(service, queue)
+    finish = queue.finish
+
+    async def cancel_after(job: Job, *, error: str = "") -> None:
+        await finish(job, error=error)
+        # The cancel lands while the worker waits for its helper task to end.
+        asyncio.get_running_loop().call_soon(loop.cancel)
+
+    monkeypatch.setattr(queue, "finish", cancel_after)
+    await QueueExecutor(service, queue).start(**_WHO, goal="Go")
+    loop = asyncio.create_task(worker.run(poll_s=0.01))
+    done, _ = await asyncio.wait([loop], timeout=2)
+    if not done:
+        loop.cancel()
+    assert done and loop.cancelled()
