@@ -107,6 +107,10 @@ async def answer_hr_question(
         return HrAnswer("clarify", "Which one or two HR topics should I look up?")
 
     config = config if config is not None else HarnessConfig()
+    # The domain router above is this app's intake, and the plan is always one search.
+    config = config.model_copy(
+        update={"intake_enabled": False, "plan_critic_enabled": False, "max_clarifications": 0}
+    )
     retrieved: dict[str, Evidence] | None = None
     search_failed = False
     lock = asyncio.Lock()

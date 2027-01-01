@@ -17,7 +17,6 @@ registry.
 | `HELIOS_MAX_RUN_TOKENS`, `HELIOS_MAX_RUN_SECONDS` | Run-wide usage limits. Time is measured while the run is active. |
 | `HELIOS_MILESTONE_TIMEOUT_S`, `HELIOS_TOOL_TIMEOUT_S`, `HELIOS_MODEL_TIMEOUT_S`, `HELIOS_MODEL_RETRIES` | Attempt, tool and provider timeouts and provider retries. Set tool retries on each `ToolSpec`. |
 | `HELIOS_MAX_OBSERVATION_CHARS`, `HELIOS_MAX_SUMMARY_CHARS`, `HELIOS_MAX_HISTORY` | Limits for observations, summaries and retained history. Set history to `0` to disable retention. |
-
 | `HELIOS_MAX_ATTEMPT_TOKENS`, `HELIOS_MAX_RUN_COST_USD`, `HELIOS_MODEL_PRICES` | Live token and dollar limits. A cost limit needs a price for every configured model, for example `{"openai/gpt-6-luna": {"input": 1, "output": 4}}` with your provider's real prices. |
 | `HELIOS_TENANT_DAILY_TOKENS`, `HELIOS_TENANT_DAILY_COST_USD` | Limits for each tenant and UTC day. |
 | `HELIOS_DB_URL`, `HELIOS_ARTIFACT_URL` | `postgresql+asyncpg://...` and `s3://BUCKET/PREFIX`, `gs://BUCKET` or `file:///PATH`. |
@@ -28,6 +27,10 @@ registry.
 | `HELIOS_ENV` | `prod` by default. `dev` lets one local person approve their own requests. |
 | `HELIOS_APPROVAL_TTL_S`, `HELIOS_APPROVAL_ROLES`, `HELIOS_WRITE_APPROVALS`, `HELIOS_IRREVERSIBLE_APPROVALS`, `HELIOS_FOUR_EYES` | Who may approve what, how many people it takes and how long a request stays valid. |
 | `HELIOS_AUDIT_PATH` | The JSONL audit log that the CLI writes. Pass any `AuditSink` to `HarnessService`. |
+| `HELIOS_INTAKE_MODEL`, `HELIOS_CRITIC_MODEL`, `HELIOS_INTAKE_ENABLED`, `HELIOS_PLAN_CRITIC_ENABLED` | The cheap calls before the work starts. Both use the cheap tier by default. |
+| `HELIOS_SCOPE_DESCRIPTION` | One or two sentences on what this deployment is for. Requests outside it are turned away. |
+| `HELIOS_MAX_CLARIFICATIONS` | Questions a run may ask the user. `0` turns them off. |
+| `HELIOS_PLAN_CONFIRM_COST_USD`, `HELIOS_CONFIRM_HIGH_RISK_PLANS`, `HELIOS_ESTIMATED_TOKENS_PER_CALL` | When a person has to accept a plan before it starts. |
 | `HELIOS_MAX_GOAL_CHARS`, `HELIOS_GUARDRAIL_MODEL`, `HELIOS_GUARDRAIL_MODEL_ENABLED`, `HELIOS_REDACT_RESULTS` | Input and output guardrails. |
 
 See [the configuration module](../src/helios/config.py) for defaults and bounds.
@@ -109,6 +112,19 @@ Workers and sweepers stop on SIGTERM. A run that is cut short is picked up once 
 If an approved call is recorded with the result `unknown`, the process died while the tool was running and
 the tool is not idempotent. Check the downstream system by hand. Helios does not repeat the call.
 
+## Waiting for people
+
+A run can wait for three things. None of them holds a lease, a worker or model budget.
+
+| Status | Shown by | Answer with |
+| --- | --- | --- |
+| `paused` | `approval_required` | `helios approve ID` or `helios deny ID` |
+| `awaiting_input` | `input_required` | `helios answer TEXT [--question ID]`, by the person who started the run |
+| `awaiting_plan_approval` | `plan_approval_required` | `helios approve-plan ID` or `helios deny-plan ID` |
+
+`helios status` lists the open ids. A request for approval expires after `HELIOS_APPROVAL_TTL_S`, and
+`helios resume` renews it. Questions do not expire.
+
 ## Monitoring
 
 Install an OpenTelemetry SDK in the process, or pass providers to `Telemetry` and that to `build_app`.
@@ -122,6 +138,7 @@ observations out of telemetry and logs, including in any separate ADK instrument
 | Gate rejection rate | Track the share of `helios.gate` spans with `helios.outcome=failed`. Watch `error` separately for verifier or artifact service failures. |
 | Tokens per successful run | Use `helios.tokens` on successful `helios.run` spans. Check the `helios.tokens` counter by role to locate growth. |
 | Approval wait | `helios.approval.wait` is the time from request to decision. Alert on old pending actions as well, which have no decision yet. |
+| Intake and plan reviews | `helios.intake` by tier, with `error` when it failed, and `helios.plan.reviews` by result. A critic that fails most plans points at the planner or at the critic's model. |
 | Cost | `helios.cost` by role and model, and `helios.run.cost` for successful runs. |
 | Model latency | `helios.model.duration` by role and model. |
 | Gate quality | `helios.gate.criteria` by kind and result. |

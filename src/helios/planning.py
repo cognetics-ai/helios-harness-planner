@@ -73,12 +73,20 @@ def validate_plan(
     max_milestones: int,
     passed: Iterable[str] = (),
     retired: Iterable[str] = (),
+    may_ask: bool = False,
 ) -> None:
     errors: list[str] = []
     passed_ids = set(passed)
     retired_ids = set(retired)
 
-    if draft.direct_answer is not None:
+    if draft.clarifying_question is not None:
+        if not draft.clarifying_question.strip():
+            errors.append("clarifying_question must be null or a question")
+        if draft.milestones or draft.direct_answer is not None:
+            errors.append("clarifying_question cannot accompany milestones or direct_answer")
+        if not may_ask:
+            errors.append("no more questions may be asked; plan with a stated assumption")
+    elif draft.direct_answer is not None:
         if not draft.direct_answer.strip():
             errors.append("direct_answer must be non-empty")
         if draft.milestones:

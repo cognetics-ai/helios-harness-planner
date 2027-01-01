@@ -83,11 +83,19 @@ async def run_worker(
                 "input_artifacts": list(input_artifacts),
                 "previous_feedback": milestone.feedback,
                 "approved_action_results": milestone.carryover,
+                **({"user_answers": milestone.answers} if milestone.answers else {}),
             },
             ensure_ascii=False,
         )
 
-        controls = control_tools(spec, guard, store, scope, input_artifacts)
+        controls = control_tools(
+            spec,
+            guard,
+            store,
+            scope,
+            input_artifacts,
+            may_ask=run.questions_asked < config.max_clarifications,
+        )
         granted = dict.fromkeys(spec.allowed_tools)
         conflicts = {tool.__name__ for tool in controls}.intersection(granted)
         if conflicts:
@@ -157,6 +165,7 @@ async def run_worker(
             "turns": guard.turns,
             "tokens": guard.tokens,
             "summary": redact(outcome.summary, config.redact_results),
+            "question": redact(outcome.question, config.redact_results),
             "detail": redact(outcome.detail, config.redact_results),
             "ledger": list(guard.ledger),
             "tainted": guard.tainted,

@@ -6,8 +6,19 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+def _require_every_field(schema: dict[str, Any]) -> None:
+    """Keep the strict schema that providers need while Python code may leave new fields out."""
+    properties = schema.get("properties", {})
+    schema["required"] = list(properties)
+    for definition in properties.values():
+        definition.pop("default", None)
+
+
 class Wire(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    """A model reply. A field added after the first release needs a default, so that sessions saved
+    before it still load. The schema sent to a model requires every field all the same."""
+
+    model_config = ConfigDict(extra="forbid", json_schema_extra=_require_every_field)
 
 
 class Record(BaseModel):
@@ -36,6 +47,22 @@ class PlanDraft(Wire):
     direct_answer: str | None
     assumptions: list[str]
     milestones: list[MilestoneSpec]
+    clarifying_question: str | None = None
+
+
+class IntakeDecision(Wire):
+    in_scope: bool
+    intent: str
+    tier: Literal["direct", "single", "plan"]
+    risk: Literal["low", "medium", "high"]
+    missing_info: list[str]
+    clarifying_question: str | None
+
+
+class PlanCritique(Wire):
+    covers_goal: bool
+    issues: list[str]
+    redundant: list[str]
 
 
 class Judgement(Wire):
@@ -109,11 +136,27 @@ class HistoryEntry(Record):
     tainted: bool = False
 
 
+class Clarification(Record):
+    """A question put to the user about the whole run, with the answer."""
+
+    question: str
+    answer: str
+    source: str
+
+
+class PlanEstimate(Record):
+    model_calls: int
+    tokens: int
+    seconds: float
+    cost_usd: float | None
+
+
 class OutcomeStatus(StrEnum):
     FINISHED = auto()
     BLOCKED = auto()
     BUDGET_EXHAUSTED = auto()
     NEEDS_APPROVAL = auto()
+    NEEDS_INPUT = auto()
     NO_FINISH = auto()
     ERROR = auto()
 
@@ -124,6 +167,7 @@ class WorkerOutcome(Record):
     artifacts: list[ArtifactRef] = Field(default_factory=list)
     ledger: list[ToolCallRecord] = Field(default_factory=list)
     pending: PendingAction | None = None
+    question: str = ""
     detail: str = ""
     turns: int = 0
     tokens: int = 0
@@ -141,6 +185,7 @@ class MilestoneStatus(StrEnum):
     PENDING = auto()
     RUNNING = auto()
     AWAITING_APPROVAL = auto()
+    AWAITING_INPUT = auto()
     PASSED = auto()
     FAILED = auto()
 
@@ -153,6 +198,8 @@ class MilestoneState(Record):
     carryover: list[str] = Field(default_factory=list)
     carried_artifacts: list[ArtifactRef] = Field(default_factory=list)
     pending: PendingAction | None = None
+    question: str = ""
+    answers: list[str] = Field(default_factory=list)
     # Sticky: a later attempt works from what a tainted one left behind.
     tainted: bool = False
 
@@ -161,9 +208,17 @@ class RunStatus(StrEnum):
     PLANNING = auto()
     EXECUTING = auto()
     PAUSED = auto()
+    AWAITING_INPUT = auto()
+    AWAITING_PLAN_APPROVAL = auto()
     SYNTHESIZING = auto()
     SUCCEEDED = auto()
     FAILED = auto()
+
+
+# Waiting for a person. No process holds the run, and the sweeper leaves it alone.
+WAITING_STATUSES = frozenset(
+    {RunStatus.PAUSED, RunStatus.AWAITING_INPUT, RunStatus.AWAITING_PLAN_APPROVAL}
+)
 
 
 class RunState(Record):
@@ -189,16 +244,28 @@ class RunState(Record):
     # An approved call that has started. It stays set if the process dies before the result.
     executing: ApprovalRecord | None = None
     recoveries: int = 0
-    command_id: str = ""
+    intake: IntakeDecision | None = None
+    question: str = ""
+    clarifications: list[Clarification] = Field(default_factory=list)
+    questions_asked: int = 0
+    pending_plan: PendingAction | None = None
+    approved_cost_usd: float = 0.0
+    command_id: str = ""  # the job that started the run
+    last_command_id: str = ""
 
 
 class Command(Record):
-    kind: Literal["start", "resume", "approve", "deny", "cancel"]
+    kind: Literal[
+        "start", "resume", "approve", "deny", "cancel", "answer", "approve_plan", "deny_plan"
+    ]
     # The queue job that carries this command, so that a second delivery is recognised.
     id: str = ""
     # Set by the sweeper. Nobody asked for this resume, so they are limited.
     automatic: bool = False
     action_id: str | None = None
+    answer: str = ""
+    # A milestone ID, or None for the only open question.
+    question_id: str | None = None
     actor: str = "user"
     roles: list[str] = Field(default_factory=list)
     tenant_id: str | None = None

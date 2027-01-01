@@ -7,6 +7,15 @@ from helios.contracts import Actor, PendingAction
 from helios.tools.registry import Effect, ToolSpec
 
 
+async def _start_plan() -> None:
+    """Start the work in a proposed plan."""
+
+
+# A plan is approved with the same policy as a tool. The colon keeps it apart from real tools.
+PLAN_ACTION = "harness:plan"
+PLAN_SPEC = ToolSpec(_start_plan, Effect.WRITE, idempotent=True)
+
+
 class ApprovalPolicy(Protocol):
     def can_approve(self, actor: Actor, action: PendingAction, spec: ToolSpec) -> bool: ...
 

@@ -16,6 +16,7 @@ from pydantic import PrivateAttr
 
 from helios.approvals import ApprovalPolicy, DevelopmentPolicy
 from helios.config import HarnessConfig
+from helios.contracts import IntakeDecision, PlanCritique
 from helios.models import Role
 from helios.orchestrator import Orchestrator
 from helios.tools.registry import ToolRegistry
@@ -52,7 +53,27 @@ class _WorkerModel(BaseLlm):
                 yield reply
 
 
+class _Always(BaseLlm):
+    """Give the same reply every time and report no usage."""
+
+    model: str = "scripted_front_end"
+    reply: str
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=self.reply)]))
+
+
+_FULL_PLAN = IntakeDecision(
+    in_scope=True, intent="", tier="plan", risk="low", missing_info=[], clarifying_question=None
+)
+_NO_ISSUES = PlanCritique(covers_goal=True, issues=[], redundant=[])
+
+
 class Harness:
+    """Intake sends everything to the planner and the critic accepts every plan, unless scripted."""
+
     app_name = "helios_test"
     user_id = "tester"
 
@@ -63,6 +84,9 @@ class Harness:
         workers: Mapping[str, Sequence[Turn]] | None = None,
         verifier: Sequence[Turn] = (),
         synthesizer: Sequence[Turn] = (),
+        intake: Sequence[Turn] | None = None,
+        direct: Sequence[Turn] = (),
+        critic: Sequence[Turn] | None = None,
         session_service: BaseSessionService | None = None,
         artifact_service: BaseArtifactService | None = None,
         registry: ToolRegistry | None = None,
@@ -73,6 +97,9 @@ class Harness:
         self.planner = ScriptedLlm(*planner)
         self.verifier = ScriptedLlm(*verifier)
         self.synthesizer = ScriptedLlm(*synthesizer)
+        self.intake = None if intake is None else ScriptedLlm(*intake)
+        self.direct = ScriptedLlm(*direct)
+        self.critic = None if critic is None else ScriptedLlm(*critic)
         self.workers = {mid: ScriptedLlm(*script) for mid, script in (workers or {}).items()}
         self._worker_model = _WorkerModel(self.workers)
         self.routes: list[tuple[Role, int]] = []
@@ -93,13 +120,23 @@ class Harness:
         )
 
     def route(self, role: Role, attempt: int) -> BaseLlm:
+        if role == "intake" and self.intake is None:
+            return _Always(reply=_FULL_PLAN.model_dump_json())
+        if role == "critic" and self.critic is None:
+            return _Always(reply=_NO_ISSUES.model_dump_json())
         self.routes.append((role, attempt))
-        return {
+        models: dict[Role, BaseLlm | None] = {
             "planner": self.planner,
             "worker": self._worker_model,
             "verifier": self.verifier,
             "synthesizer": self.synthesizer,
-        }[role]
+            "intake": self.intake,
+            "direct": self.direct,
+            "critic": self.critic,
+        }
+        model = models[role]
+        assert model is not None
+        return model
 
     async def session(self) -> Session:
         session = await self.session_service.get_session(

@@ -67,7 +67,16 @@ def audit_entries(event: HarnessEvent) -> list[tuple[str, dict[str, Any]]]:
                 )
                 for item in data.get("actions", [])
             ]
+        case "input_required":
+            return [("input_requested", {"questions": list(data["questions"])})]
+        case "plan_revised":
+            return [("plan_revised", dict(data))]
+        case "plan_approval_required":
+            keys = ("action_id", "reason", "estimate", "expires_at")
+            return [("plan_approval_requested", {key: data[key] for key in keys})]
         case "run_resumed":
+            if "answered" in data:
+                return [("input_received", {"question_id": data["answered"]})]
             entries: list[tuple[str, dict[str, Any]]] = [
                 ("approval_expired", {"action_id": item}) for item in data.get("expired", [])
             ]
@@ -134,6 +143,31 @@ class HarnessService:
         self, *, user_id: str, session_id: str, action_id: str, actor: str
     ) -> AsyncGenerator[HarnessEvent, None]:
         return self._command(user_id, session_id, Command(kind="deny", action_id=action_id), actor)
+
+    def approve_plan(
+        self, *, user_id: str, session_id: str, action_id: str, actor: str
+    ) -> AsyncGenerator[HarnessEvent, None]:
+        command = Command(kind="approve_plan", action_id=action_id)
+        return self._command(user_id, session_id, command, actor)
+
+    def deny_plan(
+        self, *, user_id: str, session_id: str, action_id: str, actor: str
+    ) -> AsyncGenerator[HarnessEvent, None]:
+        command = Command(kind="deny_plan", action_id=action_id)
+        return self._command(user_id, session_id, command, actor)
+
+    def answer(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        answer: str,
+        question_id: str | None = None,
+        actor: str | None = None,
+    ) -> AsyncGenerator[HarnessEvent, None]:
+        """Answer an open question. Only the person who started the run may do this."""
+        command = Command(kind="answer", answer=answer, question_id=question_id)
+        return self._command(user_id, session_id, command, actor)
 
     async def cancel(self, *, user_id: str, session_id: str) -> AsyncGenerator[HarnessEvent, None]:
         """Stop the run.

@@ -7,7 +7,9 @@ from google.adk.models.lite_llm import LiteLlm
 
 from helios.config import HarnessConfig
 
-Role = Literal["planner", "worker", "verifier", "synthesizer", "guardrail"]
+Role = Literal[
+    "planner", "worker", "verifier", "synthesizer", "guardrail", "intake", "direct", "critic"
+]
 
 
 class ModelRouter(Protocol):
@@ -20,6 +22,9 @@ def default_router(config: HarnessConfig) -> ModelRouter:
         "verifier": config.verifier_model,
         "synthesizer": config.synthesizer_model,
         "guardrail": config.guardrail_model,
+        "intake": config.intake_model,
+        "direct": config.intake_model,
+        "critic": config.critic_model,
     }
 
     def route(role: Role, attempt: int) -> BaseLlm:

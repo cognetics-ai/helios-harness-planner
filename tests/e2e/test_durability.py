@@ -1,6 +1,7 @@
 """Leases, crashes, cancels, budgets and the queue, driven through the public service."""
 
 import asyncio
+import json
 import os
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
@@ -713,6 +714,48 @@ async def test_sweeper_respects_a_lease_renewed_after_the_index(
     assert lease is not None
     assert await Sweeper(service, world.index, lease_ttl_s=60).sweep() == []
     assert world.index._runs == {ref: lease["expires_at"]}
+
+
+async def test_queue_carries_answers_and_plan_decisions() -> None:
+    decision: dict[str, Any] = {
+        "in_scope": True,
+        "intent": "",
+        "tier": "plan",
+        "risk": "high",
+        "missing_info": [],
+        "clarifying_question": None,
+    }
+    world, queue = World(), MemoryJobQueue()
+    harness = _simple(
+        intake=[
+            text(json.dumps({**decision, "clarifying_question": "Which?"})),
+            text(json.dumps(decision)),
+        ]
+    )
+    service = world.service(harness)
+    client, worker = QueueExecutor(service, queue), QueueWorker(service, queue)
+
+    async def step(job_id: str) -> RunState:
+        assert await worker.run_once() and queue.entries[job_id].done
+        run = await service.state(**_WHO)
+        assert run is not None
+        return run
+
+    assert (await step(await client.start(**_WHO, goal="Go"))).status == "awaiting_input"
+    answer = await client.answer(**_WHO, answer="This one")
+    held = await step(answer)
+    assert held.status == "awaiting_plan_approval" and held.pending_plan is not None
+    assert [item.answer for item in held.clarifications] == ["This one"]
+
+    # The answer is delivered again after it was used.
+    queue.entries[answer].done, queue.entries[answer].available_at = False, 0
+    assert await step(answer) == held
+
+    plan_id = held.pending_plan.action_id
+    done = await step(await client.approve_plan(**_WHO, action_id=plan_id, actor="bob"))
+    assert done.status == "succeeded"
+    late = await step(await client.deny_plan(**_WHO, action_id=plan_id, actor="bob"))
+    assert late.status == "succeeded"
 
 
 async def test_worker_stops_when_cancelled_between_jobs(monkeypatch: pytest.MonkeyPatch) -> None:

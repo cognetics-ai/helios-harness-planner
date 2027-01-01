@@ -43,6 +43,8 @@ def control_tools(
     store: ArtifactStore,
     scope: str,
     inputs: Mapping[str, ArtifactRef],
+    *,
+    may_ask: bool = False,
 ) -> list[_ControlTool]:
     expected = set(spec.expected_artifacts)
     written: dict[str, ArtifactRef] = {}
@@ -115,6 +117,33 @@ def control_tools(
         tool_context.actions.skip_summarization = True
         return {"status": "accepted"}
 
+    @_typed(question=str)
+    async def ask_user(question: str, tool_context: ToolContext) -> _ToolResult:
+        """Ask the user one question and stop until they answer. Use it only if you cannot go on.
+
+        Args:
+            question: One specific question, with the options if there are any.
+        """
+        errors = []
+        if guard.outcome is not None:
+            errors.append("attempt has ended")
+        if guard.calls_in_turn > 1:
+            errors.append("ask_user must be the only tool call in its turn")
+        if not question.strip():
+            errors.append("question must not be blank")
+        if len(question) > summary_limit:
+            errors.append(f"question exceeds the limit of {summary_limit} characters")
+        if errors:
+            return {"status": "rejected", "errors": errors}
+
+        guard.finish(
+            WorkerOutcome(
+                status=OutcomeStatus.NEEDS_INPUT, question=question, tainted=guard.tainted
+            )
+        )
+        tool_context.actions.skip_summarization = True
+        return {"status": "accepted"}
+
     @_typed(name=str, content=str)
     async def write_artifact(name: str, content: str) -> _ToolResult:
         """Save a text deliverable under one of this milestone's expected artifact names.
@@ -174,4 +203,5 @@ def control_tools(
             "next_offset": end if end < len(content) else None,
         }
 
-    return [finish_task, report_blocked, write_artifact, read_artifact]
+    tools: list[_ControlTool] = [finish_task, report_blocked, write_artifact, read_artifact]
+    return [*tools, ask_user] if may_ask else tools

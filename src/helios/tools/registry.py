@@ -10,7 +10,9 @@ from inspect import getdoc, getsource, iscoroutinefunction, signature
 from typing import Any
 
 # Every control tool. A domain tool with one of these names would shadow a harness exit.
-_RESERVED_NAMES = frozenset({"finish_task", "report_blocked", "write_artifact", "read_artifact"})
+_RESERVED_NAMES = frozenset(
+    {"finish_task", "report_blocked", "write_artifact", "read_artifact", "ask_user"}
+)
 _URL_NAME = re.compile(r"(?:^|_)(?:url|uri|href|endpoint|webhook)s?(?:_|$)")
 
 

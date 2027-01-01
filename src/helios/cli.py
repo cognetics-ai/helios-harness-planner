@@ -23,9 +23,11 @@ from helios.service import Authenticator, HarnessEvent, HarnessService
 from helios.storage import Storage, open_storage
 from helios.sweeper import Sweeper, delete_old_artifacts
 from helios.tools.registry import ToolRegistry
+from helios.transitions import open_questions
 
 WAITING = 3  # exit code: paused until someone else approves
-_USER_COMMANDS = ("run", "resume", "approve", "deny", "cancel", "status")
+_DECISIONS = ("approve", "deny", "approve-plan", "deny-plan")
+_USER_COMMANDS = ("run", "resume", *_DECISIONS, "answer", "cancel", "status")
 
 
 def _call_factory(option: str, spec: str) -> object:
@@ -100,6 +102,10 @@ async def _user_command(args: argparse.Namespace, config: HarnessConfig, storage
             print(f"{mid}: {milestone.status.value}")
             if milestone.pending is not None:
                 print(f"waiting for approval: {milestone.pending.action_id}")
+        if run.pending_plan is not None:
+            print(f"plan waiting for approval: {run.pending_plan.action_id}")
+        for name, question in open_questions(run).items():
+            print(f"question {name}: {question}")
         if text := run.final_answer or run.failure:
             print(text)
         return 0
@@ -112,8 +118,16 @@ async def _user_command(args: argparse.Namespace, config: HarnessConfig, storage
             )
         elif args.command == "resume":
             job = await queue.resume(user_id=user_id, session_id=session_id)
+        elif args.command == "answer":
+            job = await queue.answer(
+                user_id=user_id,
+                session_id=session_id,
+                answer=args.answer,
+                question_id=args.question,
+                actor=credential,
+            )
         else:
-            job = await (queue.approve if args.command == "approve" else queue.deny)(
+            job = await getattr(queue, args.command.replace("-", "_"))(
                 user_id=user_id, session_id=session_id, action_id=args.action, actor=credential
             )
         print(f"queued {job}")
@@ -123,9 +137,17 @@ async def _user_command(args: argparse.Namespace, config: HarnessConfig, storage
         # In development the owner and the caller are the same person.
         identity = {"actor": credential} if authenticator is not None else {}
         stream = service.start(user_id=user_id, session_id=session_id, goal=args.goal, **identity)
-    elif args.command in ("approve", "deny"):
-        stream = (service.approve if args.command == "approve" else service.deny)(
+    elif args.command in _DECISIONS:
+        stream = getattr(service, args.command.replace("-", "_"))(
             user_id=user_id, session_id=session_id, action_id=args.action, actor=credential
+        )
+    elif args.command == "answer":
+        stream = service.answer(
+            user_id=user_id,
+            session_id=session_id,
+            answer=args.answer,
+            question_id=args.question,
+            actor=credential,
         )
     elif args.command == "cancel":
         stream = service.cancel(user_id=user_id, session_id=session_id)
@@ -158,23 +180,49 @@ async def _follow(
             return 0
         if last_event.type == "run_finished":
             return 0 if last_event.status == RunStatus.SUCCEEDED else 1
-        if last_event.type != "approval_required":
+        if last_event.type == "input_required":
+            question_id, question = next(iter(last_event.data["questions"].items()))
+            reply = await _prompt(f"{question}\n> ")
+            if not reply.strip():
+                print(f"Waiting for an answer: helios answer TEXT --question {question_id}")
+                return WAITING
+            stream = service.answer(
+                user_id=user_id,
+                session_id=session_id,
+                answer=reply,
+                question_id=question_id,
+                actor=credential,
+            )
+            continue
+        if last_event.type == "approval_required":
+            action = PendingAction.model_validate(last_event.data["actions"][0])
+            action_id, command = action.action_id, "approve"
+            print(f"Tool {action.tool}")
+            print(json.dumps(action.args, ensure_ascii=False, sort_keys=True))
+        elif last_event.type == "plan_approval_required":
+            action_id, command = last_event.data["action_id"], "approve-plan"
+            print(json.dumps(last_event.data["estimate"], sort_keys=True))
+        else:
             return 1
-
-        action = PendingAction.model_validate(last_event.data["actions"][0])
-        print(f"Tool {action.tool}")
-        print(json.dumps(action.args, ensure_ascii=False, sort_keys=True))
         if config.env != "dev":
-            print(f"Waiting for approval: helios approve {action.action_id} --owner {user_id}")
+            print(f"Waiting for approval: helios {command} {action_id} --owner {user_id}")
             return WAITING
-        try:
-            reply = await asyncio.to_thread(input, "Approve? [y/N] ")
-        except EOFError:
-            reply = ""
-        decide = service.approve if reply == "y" else service.deny
+        approved = await _prompt("Approve? [y/N] ") == "y"
+        if command == "approve":
+            decide = service.approve if approved else service.deny
+        else:
+            decide = service.approve_plan if approved else service.deny_plan
         stream = decide(
-            user_id=user_id, session_id=session_id, action_id=action.action_id, actor=credential
+            user_id=user_id, session_id=session_id, action_id=action_id, actor=credential
         )
+
+
+async def _prompt(text: str) -> str:
+    """Ask on the terminal. With nobody there, the answer is empty."""
+    try:
+        return await asyncio.to_thread(input, text)
+    except EOFError:
+        return ""
 
 
 async def _until_stopped(work: Coroutine[Any, Any, None]) -> None:
@@ -241,6 +289,9 @@ def _parser() -> argparse.ArgumentParser:
             "resume": "continue a run that stopped",
             "approve": "approve a pending action",
             "deny": "deny a pending action",
+            "approve-plan": "let a proposed plan start",
+            "deny-plan": "reject a proposed plan and end the run",
+            "answer": "answer a question from the run",
             "cancel": "stop a run, even while it is working",
             "status": "show a session's run",
             "worker": "run queued commands (HELIOS_EXECUTOR=queue)",
@@ -252,7 +303,11 @@ def _parser() -> argparse.ArgumentParser:
     added["resume"].add_argument(
         "--force", action="store_true", help="take the run from a process you know is dead"
     )
-    for name in ("approve", "deny"):
+    added["answer"].add_argument("answer")
+    added["answer"].add_argument(
+        "--question", metavar="ID", help="which question, if there are several"
+    )
+    for name in _DECISIONS:
         added[name].add_argument("action", metavar="ACTION_ID")
     for name in ("worker", "sweeper"):
         added[name].add_argument("--once", action="store_true", help="do one round and exit")
