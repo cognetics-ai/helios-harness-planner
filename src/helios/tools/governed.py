@@ -1,8 +1,9 @@
 """Apply attempt policy to domain tool calls before execution."""
 
 import json
+from collections.abc import Awaitable, Callable, Collection
 from copy import deepcopy
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 
 from google.adk.tools.base_tool import BaseTool
@@ -14,8 +15,39 @@ from helios.artifacts import ArtifactStore
 from helios.config import HarnessConfig
 from helios.contracts import OutcomeStatus, PendingAction, ToolCallRecord, WorkerOutcome
 from helios.guard import AttemptGuard
+from helios.rendering import untrusted as wrap_untrusted
+from helios.tools.egress import check_arguments
 from helios.tools.execution import action_id, args_sha256, execute
-from helios.tools.registry import Effect, ToolSpec
+from helios.tools.registry import Effect, ToolSpec, tool_version
+
+
+async def render_observation(
+    data: object, *, untrusted: bool, limit: int, spill: Callable[[str], Awaitable[str]]
+) -> dict[str, Any]:
+    """Turn tool output into what a model may see: bounded, and labelled when it is untrusted.
+
+    ``spill`` stores the full text of an oversized result and returns the artifact's name.
+    """
+    try:
+        serialized = json.dumps(data, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError):
+        try:
+            serialized = json.dumps(data, ensure_ascii=False, default=str)
+            data = json.loads(serialized)
+        except (TypeError, ValueError, RecursionError) as exc:
+            # The tool did run. Say so, or the worker may repeat a completed write.
+            return {
+                "status": "error",
+                "error": f"the tool ran, but its result is not valid JSON: {exc}"[:500],
+            }
+    observation: dict[str, Any] = {"status": "ok", "untrusted": untrusted}
+    if len(serialized) > limit:
+        observation.update(truncated=True, artifact=await spill(serialized))
+        data = serialized[:limit]
+    elif untrusted and not isinstance(data, str):
+        data = serialized
+    observation["data"] = wrap_untrusted(data) if untrusted and isinstance(data, str) else data
+    return observation
 
 
 class GovernedTool(BaseTool):
@@ -29,6 +61,8 @@ class GovernedTool(BaseTool):
         run_id: str,
         milestone_id: str,
         scope: str,
+        requested_by: str = "",
+        decided: Collection[str] = (),
     ) -> None:
         self._function = FunctionTool(spec.fn)
         super().__init__(name=self._function.name, description=self._function.description)
@@ -39,17 +73,22 @@ class GovernedTool(BaseTool):
         self._run_id = run_id
         self._milestone_id = milestone_id
         self._scope = scope
+        self._requested_by = requested_by
+        self._decided = decided
 
     def _get_declaration(self) -> FunctionDeclaration | None:
         return self._function._get_declaration()
 
     async def run_async(self, *, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any]:
         started = monotonic()
-        record = ToolCallRecord(
-            tool=self.name, args_sha256=args_sha256(args), status="error", duration_ms=0
-        )
         try:
-            denial = self._guard.admit(self.name, record.args_sha256)
+            digest = args_sha256(args)
+        except (TypeError, ValueError):
+            self._guard.admit(self.name, "invalid")
+            return {"status": "error", "error": "the arguments are not valid JSON"}
+        record = ToolCallRecord(tool=self.name, args_sha256=digest, status="error", duration_ms=0)
+        try:
+            denial = self._guard.admit(self.name, digest) or check_arguments(self._spec, args)
             call_number = self._guard.tool_calls
             if denial is not None:
                 record.status = "denied"
@@ -57,13 +96,24 @@ class GovernedTool(BaseTool):
 
             key = action_id(self._run_id, self._milestone_id, self.name, args)
             reason = self._approval_reason()
+            if reason is not None and key in self._decided:
+                record.status = "denied"
+                return {
+                    "status": "denied",
+                    "error": "this exact action was already decided. See approved_action_results",
+                }
             if reason is not None:
+                now = time()
                 pending = PendingAction(
                     action_id=key,
                     milestone_id=self._milestone_id,
                     tool=self.name,
                     args=deepcopy(args),
                     reason=reason,
+                    requested_by=self._requested_by,
+                    created_at=now,
+                    expires_at=now + self._config.approval_ttl_s,
+                    tool_version=tool_version(self._spec),
                 )
                 self._guard.finish(
                     WorkerOutcome(
@@ -81,9 +131,22 @@ class GovernedTool(BaseTool):
             if result["status"] == "error":
                 return result
 
-            observation = await self._observation(result["data"], call_number)
+            # Set before rendering: whatever happens to the output, the effect has taken place.
             record.status = "ok"
-            return observation
+
+            async def spill(text: str) -> str:
+                name = f"call{call_number}.txt"
+                self._guard.artifacts[name] = await self._store.put(
+                    f"{self._scope}.obs", name, text
+                )
+                return name
+
+            return await render_observation(
+                result["data"],
+                untrusted=self._spec.untrusted_output,
+                limit=self._config.max_observation_chars,
+                spill=spill,
+            )
         finally:
             record.duration_ms = int((monotonic() - started) * 1000)
             self._guard.ledger.append(record)
@@ -94,21 +157,3 @@ class GovernedTool(BaseTool):
         if self._spec.effect == Effect.WRITE and self._guard.tainted:
             return "writes in a tainted attempt require approval"
         return None
-
-    async def _observation(self, data: object, call_number: int) -> dict[str, Any]:
-        untrusted = self._spec.untrusted_output
-        serialized = json.dumps(data, ensure_ascii=False, allow_nan=False)
-        limit = self._config.max_observation_chars
-        observation: dict[str, Any] = {"status": "ok", "untrusted": untrusted}
-        if len(serialized) > limit:
-            name = f"call{call_number}.txt"
-            self._guard.artifacts[name] = await self._store.put(
-                f"{self._scope}.obs", name, serialized
-            )
-            data = serialized[:limit]
-            observation.update(truncated=True, artifact=name)
-
-        if untrusted and isinstance(data, str):
-            data = f"<untrusted>\n{data}\n</untrusted>"
-        observation["data"] = data
-        return observation

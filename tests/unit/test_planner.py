@@ -172,7 +172,11 @@ async def test_replan_input(registry: ToolRegistry, replan: RunState) -> None:
     assert tokens == 15
     prompt = _prompt(model, 0)
     assert json.loads(_section(prompt, "completed")) == [
-        {"id": "m1", "title": "Source collection", "summary": "Collected two dated sources"}
+        {
+            "id": "m1",
+            "title": "Source collection",
+            "summary": "<untrusted>\nCollected two dated sources\n</untrusted>",
+        }
     ]
     assert _section(prompt, "failure") == replan.replan_reason
     assert json.loads(_section(prompt, "used_ids")) == ["m1", "m2", "m3", "m4"]

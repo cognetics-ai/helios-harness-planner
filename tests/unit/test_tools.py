@@ -3,6 +3,7 @@ from hashlib import sha256
 
 import pytest
 
+from helios.errors import ToolArgumentError
 from helios.tools.execution import action_id, args_sha256, execute, idempotency_key
 from helios.tools.registry import Effect, ToolRegistry, ToolSpec
 
@@ -121,7 +122,7 @@ async def test_execute_returns_errors_as_data() -> None:
     assert timed_out["error"].startswith("TimeoutError:")
 
 
-@pytest.mark.parametrize("error_type", [ConnectionError, ValueError, TypeError])
+@pytest.mark.parametrize("error_type", [ConnectionError, ValueError, TypeError, ToolArgumentError])
 async def test_execute_retries_transient_errors_only(
     error_type: type[Exception], backoffs: list[float]
 ) -> None:
@@ -138,10 +139,11 @@ async def test_execute_retries_transient_errors_only(
         ToolSpec(flaky, Effect.READ, retries=2), {"value": "report"}, key="flaky", timeout_s=1
     )
 
-    if error_type is ConnectionError:
+    if error_type in (ConnectionError, ValueError):
         assert result == {"status": "ok", "data": "report"}
         assert attempts == 3
-        assert backoffs == [0.2, 0.4]
+        assert len(backoffs) == 2
+        assert 0.1 <= backoffs[0] <= 0.2 <= backoffs[1] <= 0.4
     else:
         assert result == {"status": "error", "error": f"{error_type.__name__}: failed"}
         assert attempts == 1

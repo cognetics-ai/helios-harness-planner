@@ -266,7 +266,7 @@ async def test_history_reaches_the_next_plan(max_history: int) -> None:
         [{"goal": first_goal[:1000], "answer": first_answer[:2000]}] if max_history else []
     )
     assert (await harness.session()).state["harness:history"] == (
-        [{"goal": "Second goal", "answer": "Next answer"}] if max_history else []
+        [{"goal": "Second goal", "answer": "Next answer", "tainted": False}] if max_history else []
     )
 
 

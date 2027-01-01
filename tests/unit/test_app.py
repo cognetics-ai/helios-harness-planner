@@ -26,7 +26,8 @@ def clear_helios_environment(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def cli_options(tmp_path: Path) -> list[str]:
+def cli_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    monkeypatch.setenv("HELIOS_ENV", "dev")  # the local user name counts as an identity only here
     return [
         "--tools",
         "apps.helios_app.tools:demo_registry",

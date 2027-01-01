@@ -80,7 +80,9 @@ def _scripts(*, select: str | None = None) -> Harness:
                     continue
                 observation = response.response
                 assert observation is not None and observation["untrusted"] is True
-                sources = observation["data"]["sources"]
+                data = observation["data"]
+                body = data.removeprefix("<untrusted>\n").removesuffix("\n</untrusted>")
+                sources = json.loads(body)["sources"]
                 selected.extend(dict.fromkeys(source["ref"] for source in sources))
         return _finish(f"Authorized source references: {', '.join(selected)}")
 

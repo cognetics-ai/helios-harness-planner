@@ -19,7 +19,7 @@ Guardrails live in code. A model can ignore a prompt; it cannot ignore a tool th
 
 **In scope:** the harness as a Python library, an ADK app entry point, a CLI, persistence, approvals,
 offline tests, a live evaluation suite.
-**Out of scope for v1:** a web UI, authentication, long-term memory across sessions, code-execution
+**Out of scope:** a web UI, issuing identities (the host verifies them, see 21.1), long-term memory across sessions, code-execution
 sandboxes, voice, distributing one run over several processes.
 
 ## 2. Architecture
@@ -64,6 +64,8 @@ memory into one reply, and giving the planner that job would mix strategy with p
 | INV-7 | An irreversible tool never runs without a recorded human approval of those exact arguments. | `GovernedTool`; `decide` |
 | INV-8 | A worker can call only the tools its milestone was granted. | Tool list per attempt; plan validation |
 | INV-9 | After a crash at any commit point, `resume` continues without repeating passed milestones. | Commit before act |
+| INV-10 | Taint never decreases. It passes through retries, approvals, replans and history. | `MilestoneState.tainted`; `RunState.plan_tainted` |
+| INV-11 | A side effect is audited as approved before it runs, and with its result after. | `HarnessService`; section 21.5 |
 
 ## 3. Modules
 
@@ -76,13 +78,18 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `contracts.py` | All Pydantic models and enums | no |
 | `planning.py` | Plan validation, DAG queries | no |
 | `transitions.py` | Pure state machine | no |
+| `redaction.py` | `redact(text, categories)` | no |
 | `artifacts.py` | `ArtifactStore` over ADK's artifact service | yes |
 | `models.py` | `ModelRouter` | yes |
 | `runtime.py` | `run_isolated`: the only place a nested `Runner` is built | yes |
 | `rendering.py` | `block(tag, value)` prompt formatting | no |
 | `structured.py` | Structured call with bounded repair | yes |
 | `tools/registry.py` | `Effect`, `ToolSpec`, `ToolRegistry`, action ids | no |
+| `tools/egress.py` | Argument and destination checks | no |
 | `tools/execution.py` | `execute`: timeout, retry, error capture, idempotency key | no |
+| `approvals.py` | `ApprovalPolicy` and its defaults | no |
+| `guardrails.py` | Input and output guardrails | yes |
+| `audit.py` | `AuditSink`, hash-chained JSONL | no |
 | `guard.py` | `AttemptGuard`: per-attempt budgets and outcome | yes |
 | `tools/governed.py` | `GovernedTool`: policy around one domain tool | yes |
 | `tools/control.py` | `finish_task`, `report_blocked`, `write_artifact`, `read_artifact` | yes |
@@ -119,6 +126,15 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `max_observation_chars` | 8000 | >=200 | Longer results spill to an artifact |
 | `max_summary_chars` | 2000 | >=100 | Worker summary |
 | `max_history` | 5 | >=0 | Past goal/answer pairs shown to the planner |
+| `env` | `prod` | `dev`, `prod` | `dev` is one person on one machine: one approval, which may be their own |
+| `approval_ttl_s` | 86400 | >0 | How long a request may wait for approval |
+| `approval_roles` | `approver`: write, irreversible, all tools | | Role to effects and tools |
+| `write_approvals`, `irreversible_approvals` | 1, 2 | >=1 | Distinct approvers needed |
+| `four_eyes` | true | | The requester may not approve |
+| `audit_path` | none | | JSONL audit log for the CLI |
+| `max_goal_chars` | 20000 | >=1 | Longer goals are blocked |
+| `guardrail_model`, `guardrail_model_enabled` | `openai/gpt-6-luna`, false | | Optional classifier |
+| `redact_results` | credential, financial | | Removed from summaries and replies |
 
 ## 5. How this maps to ADK
 
@@ -225,9 +241,14 @@ class VerifierReport(Wire):
 class ArtifactRef(Record):     name: str; key: str; version: int; sha256: str; size: int
 class MemoryEntry(Record):     milestone_id: str; title: str; summary: str; artifacts: list[ArtifactRef]; tainted: bool
 class ToolCallRecord(Record):  tool: str; args_sha256: str; status: Literal["ok","error","denied","approval_required"]; duration_ms: int
-class PendingAction(Record):   action_id: str; milestone_id: str; tool: str; args: dict[str, Any]; reason: str
-class ApprovalRecord(Record):  action_id: str; tool: str; args_sha256: str; decision: Literal["approved","denied"]; actor: str
-class HistoryEntry(Record):    goal: str; answer: str
+class Actor(Record):           id: str; roles: list[str] = []; tenant_id: str | None = None
+class PendingAction(Record):
+    action_id: str; milestone_id: str; tool: str; args: dict[str, Any]; reason: str; requested_by: str = ""
+    created_at: float = 0; expires_at: float | None = None; tool_version: str = ""; approvals: list[ApprovalRecord] = []
+class ApprovalRecord(Record):
+    action_id: str; tool: str; args_sha256: str; decision: Literal["approved","denied","expired"]; actor: str
+    decided_at: float = 0; result: Literal["ok","error","unknown"] | None = None
+class HistoryEntry(Record):    goal: str; answer: str; tainted: bool = False
 
 class OutcomeStatus(StrEnum):  FINISHED BLOCKED BUDGET_EXHAUSTED NEEDS_APPROVAL NO_FINISH ERROR
 class WorkerOutcome(Record):
@@ -240,7 +261,8 @@ class GateDecision(Record):    passed: bool; judgements: list[Judgement]; feedba
 class MilestoneStatus(StrEnum): PENDING RUNNING AWAITING_APPROVAL PASSED FAILED
 class MilestoneState(Record):
     spec: MilestoneSpec; status = PENDING; attempts: int = 0; feedback: str = ""
-    carryover: list[str] = []; pending: PendingAction | None = None
+    carryover: list[str] = []; carried_artifacts: list[ArtifactRef] = []
+    pending: PendingAction | None = None; tainted: bool = False
 
 class RunStatus(StrEnum):      PLANNING EXECUTING PAUSED SYNTHESIZING SUCCEEDED FAILED
 class RunState(Record):
@@ -248,9 +270,11 @@ class RunState(Record):
     milestones: dict[str, MilestoneState] = {}; retired_ids: list[str] = []
     replans: int = 0; replan_reason: str = ""; tokens: int = 0; active_seconds: float = 0
     approvals: list[ApprovalRecord] = []; final_answer: str = ""; failure: str = ""
+    requested_by: str = ""; tenant_id: str | None = None; plan_tainted: bool = False; flags: list[str] = []
 
 class Command(Record):
-    kind: Literal["start","resume","approve","deny","cancel"]; action_id: str | None = None; actor: str = "user"
+    kind: Literal["start","resume","approve","deny","cancel"]; action_id: str | None = None
+    actor: str = "user"; roles: list[str] = []; tenant_id: str | None = None
 ```
 
 The one-line forms above are shorthand. Write them out as normal classes, with `Field(default_factory=...)`
@@ -441,21 +465,25 @@ non-async function (it would block every parallel worker), and a WRITE or IRREVE
 `idempotent=True`. That flag is the author's promise to pass `idempotency_key()` downstream.
 
 `execute` never raises, apart from cancellation. It returns `{"status": "ok", "data": ...}` or
-`{"status": "error", "error": "Type: message"}` (500 characters). It retries up to `retries` times with
-backoff `min(0.2 * 2**n, 5)` seconds, but not for `TypeError` or `ValueError`, which mean bad arguments.
+`{"status": "error", "error": "Type: message"}` (redacted, 500 characters). It retries up to `retries`
+times, waiting between half and all of `min(0.2 * 2**n, 5)` seconds so that parallel workers spread out. It
+does not retry `TypeError` or `ToolArgumentError`, which mean bad arguments. Other `ValueError`s are retried,
+because libraries raise them for bad responses too.
 The key stays the same across retries.
 
 `GovernedTool(BaseTool)` wraps a `FunctionTool` and delegates its declaration. `run_async`:
 
-1. `guard.admit(...)`; on denial return `{"status": "denied", "error": reason}`.
+1. `guard.admit(...)`, then `check_arguments` (21.3); on denial return `{"status": "denied", "error": reason}`.
 2. Approval is needed if the effect is IRREVERSIBLE, or if it is WRITE and the attempt is **tainted**
    (section 15). If so, set outcome `NEEDS_APPROVAL` with a `PendingAction` and return
-   `{"status": "approval_required"}` **without running the tool**.
+   `{"status": "approval_required"}` **without running the tool**. An action already denied or completed in
+   this run is denied instead, so a worker cannot prompt for it for ever.
 3. If `untrusted_output`, mark the attempt tainted.
 4. `execute(...)` with `action_id` as the key.
 5. If the serialised result is over `max_observation_chars`, store it in full under scope
    `<scope>.obs` as `call<N>.txt` and return the first part with `"truncated": true, "artifact": name`.
-6. Return `{"status": "ok", "untrusted": bool, "data": ...}`.
+6. Return `{"status": "ok", "untrusted": bool, "data": ...}`. Untrusted data of any type is JSON text inside
+   `<untrusted>` tags, and text cannot close its own tag. `render_observation` does steps 5 and 6.
 
 Every call appends a `ToolCallRecord`. The ledger holds hashes, not arguments or results.
 
@@ -589,7 +617,8 @@ next plain message would replay an old command.
 | `cancel` | `fail("cancelled by the user")` | rejected |
 
 **Approve what you see.** On approval the *harness* runs the stored tool call with the stored arguments,
-then gives the result to a fresh attempt through `carryover`. The worker does not reissue the call,
+then gives the bounded observation to a fresh attempt through `carryover`. Long output goes to an artifact
+that the attempt can read. A failed call is reported as FAILED, never as done. The worker does not reissue the call,
 because it might reissue a different one. On denial, the next attempt is told not to try again.
 
 **Crash safety.** The approved call runs before its result is committed, so a crash in between repeats it
@@ -761,3 +790,49 @@ private attributes. Do not mock the class under test.
 
 One lesson runs the other way: harness parts encode assumptions about what models cannot do, and those
 expire. Once live evaluations exist, switch parts off one at a time and drop what no longer helps.
+
+## 21. Security controls
+
+### 21.1 Identity
+
+`HarnessService(authenticator=...)` turns the credential passed as `actor` into an `Actor` with an id, roles
+and a tenant. `start`, `approve` and `deny` need a credential when an authenticator is set. Without one,
+actors have no roles, so the production policy refuses every approval. A typed `/approve` in a chat carries no
+identity and is refused in production for the same reason. The host MUST NOT let clients set
+`harness:command` through ADK's `state_delta`.
+
+### 21.2 Approval policy (`approvals.py`)
+
+`ApprovalPolicy` answers `can_approve`, `required_approvals` and `allows_self_approval`. An approval is
+refused, with no state change, when the request has expired, the tool's version differs from the one
+requested, the actor lacks the role, the actor belongs to another tenant, the actor made the request (four
+eyes), or the actor has already approved it. The tool runs only after the required number of distinct people
+approve. `/resume` settles requests that expired or changed as `expired`, and the worker may ask again.
+
+`tool_version` hashes the function's name, source and policy fields. It does not cover helpers it calls.
+
+### 21.3 Egress
+
+`ToolSpec(allowed_hosts=..., validate_args=...)` is checked before approval and before the tool runs. Every
+argument named like a URL, and every string that is one, must be an absolute http(s) URL to an allowed host,
+without credentials or ambiguous characters. A READ tool with a URL parameter MUST declare `allowed_hosts`
+or set `allow_free_url=True`, or registration fails. Redirects are the tool author's responsibility.
+
+### 21.4 Guardrails and redaction
+
+Input guardrails run before any model sees the goal. `block` ends the run and keeps the goal out of history;
+`flag` is recorded in `RunState.flags`. Heuristics only flag, because they have false positives. Output
+guardrails run on every reply before it is stored: they remove credentials and financial data, and embedded
+remote content when the run is tainted. If an output guardrail fails, the reply is withheld.
+
+`redact` covers credentials, cards, accounts and email. Errors and audit records drop all of them. Summaries
+and replies drop `redact_results`. Approval requests show the exact arguments: people approve what they see.
+
+### 21.5 Audit (`audit.py`)
+
+The service writes one record for each run start and finish, accepted plan, approval requested, approved,
+denied or expired, executed action with its result, cancel, guardrail result and rejected command. Goals and
+arguments do not appear; arguments have a hash. The orchestrator waits for the record before it goes on, so an
+action that cannot be audited does not run. Each record holds the hash of the one before it.
+`helios audit-verify` finds edits, deletions and reordering. Truncation at the end needs the last hash to be
+stored elsewhere. Runs started outside `HarnessService`, such as by `adk web`, are not audited.

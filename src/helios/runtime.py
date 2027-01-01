@@ -13,6 +13,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
 from helios.errors import HarnessFault, classify, describe
+from helios.redaction import redact
 
 
 @dataclass(frozen=True)
@@ -82,4 +83,6 @@ async def run_isolated(agent: LlmAgent, message: str, *, max_llm_calls: int) -> 
             raise fault from exc
         error = describe(exc)
 
-    return IsolatedResult(text=final_text, tokens=tokens, error=error)
+    return IsolatedResult(
+        text=final_text, tokens=tokens, error=redact(error) if error is not None else None
+    )

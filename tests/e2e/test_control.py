@@ -163,8 +163,11 @@ async def test_approve_runs_the_stored_call_once_and_continues(
             args_sha256=args_sha256(pending.args),
             decision="approved",
             actor="authenticated-reviewer",
+            decided_at=final.approvals[0].decided_at,
+            result="ok",
         )
     ]
+    assert final.approvals[0].decided_at > 0
     notes = json.loads(_prompt(harness.workers["m1"], 1))["approved_action_results"]
     assert "Published Draft" in notes[0]
     assert events[0].actions.state_delta["harness:command"] is None
