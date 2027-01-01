@@ -22,6 +22,7 @@ from pydantic import Field, SkipValidation
 from helios.approvals import PLAN_ACTION, PLAN_SPEC, ApprovalPolicy, default_policy, refusal
 from helios.artifacts import ArtifactStore
 from helios.budget import RunBudget
+from helios.capabilities.catalog import Capabilities
 from helios.config import HarnessConfig
 from helios.contracts import (
     Actor,
@@ -52,13 +53,14 @@ from helios.models import ModelRouter
 from helios.plan_review import approval_request, compare_plans
 from helios.planning import ready
 from helios.redaction import redact
+from helios.rendering import untrusted
 from helios.runtime import metered
 from helios.steps import Steps, classified
 from helios.stores import CancelSignals, QuotaStore
 from helios.telemetry import Telemetry
 from helios.tools.execution import args_sha256, execute
 from helios.tools.governed import fit, render_observation
-from helios.tools.registry import ToolRegistry, ToolSpec, tool_version
+from helios.tools.registry import Effect, ToolRegistry, ToolSpec, tool_version
 from helios.transitions import (
     add_answer,
     add_approval,
@@ -67,6 +69,7 @@ from helios.transitions import (
     ask,
     attach_result,
     claim,
+    conflicts,
     decide,
     decide_plan,
     fail,
@@ -128,6 +131,10 @@ class Orchestrator(BaseAgent):
     )
     signals: SkipValidation[CancelSignals] | None = Field(default=None, exclude=True, repr=False)
     quota: SkipValidation[QuotaStore] | None = Field(default=None, exclude=True, repr=False)
+    # Skills and profiles besides the tools in ``registry``.
+    capabilities: SkipValidation[Capabilities] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     clock: Callable[[], float] = Field(default=time.time, exclude=True, repr=False)
 
     def _event(
@@ -179,6 +186,33 @@ class Orchestrator(BaseAgent):
             content=None
             if reply is None
             else types.Content(role="model", parts=[types.Part(text=reply)]),
+        )
+
+    def _runs_alone(self, run: RunState, mid: str) -> bool:
+        """Two writers, or a writer and a reader, can see each other's half-finished work."""
+        if self.config.parallel_policy == "always":
+            return False
+        return any(
+            (spec := self.registry.get(name)) is None or spec.effect != Effect.READ
+            for name in run.milestones[mid].spec.allowed_tools
+        )
+
+    def _check_decisions(
+        self, run: RunState, outcome: WorkerOutcome, gate: GateDecision
+    ) -> tuple[WorkerOutcome, GateDecision]:
+        """Reject work that contradicts a decision a sibling made while it was running."""
+        clashes = conflicts(run, outcome.decisions)
+        if not clashes:
+            return outcome, gate
+        feedback = "\n".join(
+            f"decision {item.key!r} was already made by {item.milestone_id}: follow "
+            + (untrusted(item.value) if item.tainted else repr(item.value))
+            for item in clashes
+        )
+        tainted = outcome.tainted or any(item.tainted for item in clashes)
+        return (
+            outcome.model_copy(update={"tainted": tainted}),
+            gate.model_copy(update={"passed": False, "feedback": feedback}),
         )
 
     def _spec(self, action: PendingAction) -> ToolSpec | None:
@@ -510,7 +544,10 @@ class Orchestrator(BaseAgent):
             run.plan_tainted = any(entry.tainted for entry in shown_history)
         running: dict[str, asyncio.Task[tuple[WorkerOutcome, GateDecision | None]]] = {}
         tasks: set[asyncio.Task[Any]] = set()
-        steps = Steps(self.registry, self.router, self.config, self.telemetry)
+        capabilities = self.capabilities or Capabilities(self.registry)
+        if capabilities.tools is not self.registry:
+            raise HarnessFault("registry and capabilities.tools must be the same object")
+        steps = Steps(capabilities, self.router, self.config, self.telemetry)
         budget = RunBudget(self.config, tokens=run.tokens, cost_usd=run.cost_usd)
         started_at = monotonic()
         starting_seconds = run.active_seconds
@@ -808,6 +845,12 @@ class Orchestrator(BaseAgent):
 
                 free_slots = self.config.max_parallel - len(running)
                 for mid in ready(run.milestones)[:free_slots]:
+                    if running and (
+                        self._runs_alone(run, mid)
+                        or any(self._runs_alone(run, other) for other in running)
+                    ):
+                        # Stop here rather than skip it, or later readers could starve a writer.
+                        break
                     run = start_attempt(run, mid)
                     yield commit("milestone_started", details={"milestone_id": mid})
                     if time_remaining() == 0:
@@ -845,6 +888,8 @@ class Orchestrator(BaseAgent):
                                 "detail": f"no more questions may be asked: {outcome.question}",
                             }
                         )
+                    if gate is not None and gate.passed:
+                        outcome, gate = self._check_decisions(run, outcome, gate)
                     run = apply_result(
                         run, mid, outcome, gate, max_attempts=self.config.max_attempts
                     )

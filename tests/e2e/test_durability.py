@@ -756,3 +756,23 @@ async def test_queue_carries_answers_and_plan_decisions() -> None:
     assert done.status == "succeeded"
     late = await step(await client.deny_plan(**_WHO, action_id=plan_id, actor="bob"))
     assert late.status == "succeeded"
+
+
+async def test_worker_stops_when_cancelled_between_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
+    world, queue = World(), MemoryJobQueue()
+    service = world.service(_simple())
+    worker = QueueWorker(service, queue)
+    finish = queue.finish
+
+    async def cancel_after(job: Job, *, error: str = "") -> None:
+        await finish(job, error=error)
+        # The cancel lands while the worker waits for its helper task to end.
+        asyncio.get_running_loop().call_soon(loop.cancel)
+
+    monkeypatch.setattr(queue, "finish", cancel_after)
+    await QueueExecutor(service, queue).start(**_WHO, goal="Go")
+    loop = asyncio.create_task(worker.run(poll_s=0.01))
+    done, _ = await asyncio.wait([loop], timeout=2)
+    if not done:
+        loop.cancel()
+    assert done and loop.cancelled()

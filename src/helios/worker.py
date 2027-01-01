@@ -3,6 +3,7 @@
 import json
 from asyncio import timeout
 from collections.abc import Mapping
+from functools import partial
 
 from google.adk.agents import LlmAgent
 from google.adk.agents.llm_agent import ToolUnion
@@ -10,11 +11,12 @@ from google.genai import types
 
 from helios.artifacts import ArtifactStore
 from helios.budget import RunBudget
+from helios.capabilities.catalog import Capabilities
 from helios.config import HarnessConfig
 from helios.contracts import MemoryEntry, OutcomeStatus, RunState, WorkerOutcome
 from helios.errors import HarnessFault, classify, describe
 from helios.guard import AttemptGuard
-from helios.models import ModelRouter
+from helios.models import ModelRouter, build_model, by_attempt
 from helios.planning import ancestors
 from helios.redaction import redact
 from helios.rendering import untrusted
@@ -36,6 +38,11 @@ not observe. If the milestone cannot be done as written, call report_blocked and
 missing."""
 
 
+DECISIONS_INSTRUCTION = """\
+Other milestones work on the same goal and cannot see you. Follow every entry in decisions. When you
+choose something they must match, such as a name, a format or a unit, call record_decision."""
+
+
 async def run_worker(
     run: RunState,
     milestone_id: str,
@@ -46,7 +53,12 @@ async def run_worker(
     router: ModelRouter,
     config: HarnessConfig,
     budget: RunBudget | None = None,
+    capabilities: Capabilities | None = None,
 ) -> WorkerOutcome:
+    capabilities = capabilities or Capabilities(registry)
+    profile = capabilities.profile_for(run.milestones.get(milestone_id))
+    if profile is not None and profile.max_iterations is not None:
+        config = config.model_copy(update={"max_iterations": profile.max_iterations})
     guard = AttemptGuard(config)
     if budget is not None:
         guard = AttemptGuard(config, run_exhausted=budget.exhausted)
@@ -62,6 +74,7 @@ async def run_worker(
         }
         guard.tainted = (
             run.plan_tainted
+            or any(item.tainted for item in run.decisions)
             or milestone.tainted
             or any(entry.tainted for entry in entries.values())
         )
@@ -69,6 +82,26 @@ async def run_worker(
         input_artifacts = {
             f"{mid}/{ref.name}": ref for mid, entry in entries.items() for ref in entry.artifacts
         }
+        skills = [capabilities.skills[name] for name in dict.fromkeys(spec.skills)]
+        resources = {
+            f"skills/{skill.name}/{name}": partial(skill.read_resource, name)
+            for skill in skills
+            for name in skill.resources
+        }
+        extras: dict[str, object] = {}
+        if milestone.answers:
+            extras["user_answers"] = milestone.answers
+        if run.decisions:
+            extras["decisions"] = [
+                {
+                    "key": item.key,
+                    "value": untrusted(item.value) if item.tainted else item.value,
+                    "from": item.milestone_id,
+                }
+                for item in run.decisions
+            ]
+        if resources:
+            extras["skill_resources"] = list(resources)
         brief = json.dumps(
             {
                 "milestone": spec.model_dump(mode="json"),
@@ -83,7 +116,7 @@ async def run_worker(
                 "input_artifacts": list(input_artifacts),
                 "previous_feedback": milestone.feedback,
                 "approved_action_results": milestone.carryover,
-                **({"user_answers": milestone.answers} if milestone.answers else {}),
+                **extras,
             },
             ensure_ascii=False,
         )
@@ -95,6 +128,8 @@ async def run_worker(
             scope,
             input_artifacts,
             may_ask=run.questions_asked < config.max_clarifications,
+            may_decide=len(run.milestones) > 1,
+            resources=resources,
         )
         granted = dict.fromkeys(spec.allowed_tools)
         conflicts = {tool.__name__ for tool in controls}.intersection(granted)
@@ -125,9 +160,21 @@ async def run_worker(
         instruction = WORKER_INSTRUCTION.format(
             max_iterations=config.max_iterations, max_tool_calls=config.max_tool_calls
         )
+        if run.decisions or len(run.milestones) > 1:
+            instruction += "\n\n" + DECISIONS_INSTRUCTION
+        # After the contract above, which a profile or a skill must not replace.
+        if profile is not None:
+            instruction += f"\n\n<profile>\n{profile.instruction.strip()}\n</profile>"
+        for skill in skills:
+            instruction += f'\n\n<skill name="{skill.name}">\n{skill.read().strip()}\n</skill>'
+        model = (
+            build_model(by_attempt(profile.models, attempt), config)
+            if profile is not None and profile.models
+            else router("worker", attempt)
+        )
         agent = LlmAgent(
             name="worker",
-            model=router("worker", attempt),
+            model=model,
             instruction=lambda _context: instruction,
             tools=tools,
             before_model_callback=guard.before_model,
@@ -167,6 +214,16 @@ async def run_worker(
             "summary": redact(outcome.summary, config.redact_results),
             "question": redact(outcome.question, config.redact_results),
             "detail": redact(outcome.detail, config.redact_results),
+            "decisions": [
+                item.model_copy(
+                    update={
+                        "value": redact(item.value, config.redact_results),
+                        "rationale": redact(item.rationale, config.redact_results),
+                        "tainted": guard.tainted,
+                    }
+                )
+                for item in guard.decisions.values()
+            ],
             "ledger": list(guard.ledger),
             "tainted": guard.tainted,
         }

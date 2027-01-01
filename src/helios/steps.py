@@ -9,6 +9,7 @@ from opentelemetry.trace import Span
 
 from helios.artifacts import ArtifactStore
 from helios.budget import RoleMeter, RunBudget
+from helios.capabilities.catalog import Capabilities
 from helios.config import HarnessConfig
 from helios.contracts import (
     GateDecision,
@@ -31,7 +32,6 @@ from helios.runtime import metered
 from helios.structured import RoleFailed
 from helios.synthesizer import synthesize
 from helios.telemetry import Telemetry
-from helios.tools.registry import ToolRegistry
 from helios.worker import run_worker
 
 _T = TypeVar("_T")
@@ -53,12 +53,12 @@ class Steps:
 
     def __init__(
         self,
-        registry: ToolRegistry,
+        capabilities: Capabilities,
         router: ModelRouter,
         config: HarnessConfig,
         telemetry: Telemetry,
     ) -> None:
-        self.registry = registry
+        self.capabilities = capabilities
         self.router = router
         self.config = config
         self.telemetry = telemetry
@@ -88,7 +88,8 @@ class Steps:
                     run,
                     memory,
                     history,
-                    registry=self.registry,
+                    registry=self.capabilities.tools,
+                    capabilities=self.capabilities,
                     router=self.router,
                     config=self.config,
                     rejected=rejected,
@@ -113,8 +114,10 @@ class Steps:
             metered(self.meter(budget, "intake")),
         ):
             try:
+                offered = await self.capabilities.search(run.goal, self.config.capability_top_k)
+                tools = self.capabilities.tools.catalog(offered.tools)
                 decision, span.tokens = await route_request(
-                    run, history, self.registry.catalog(), router=self.router, config=self.config
+                    run, history, tools, router=self.router, config=self.config
                 )
             except RecoverableFault as exc:
                 span.tokens = exc.tokens if isinstance(exc, RoleFailed) else 0
@@ -159,6 +162,20 @@ class Steps:
             self.telemetry.record_plan_review(span.outcome)
             return critique
 
+    async def single(self, run: RunState) -> PlanDraft:
+        """Give one worker the best matching capabilities."""
+        query = "\n".join([run.goal, *(item.answer for item in run.clarifications)])
+        offered = await self.capabilities.search(query, self.config.capability_top_k)
+        # With no planner to choose, take only skills that match and whose tools are on offer.
+        skills = [
+            name
+            for name in offered.matched_skills[:3]
+            if set(self.capabilities.skills[name].required_tools) <= set(offered.tools)
+        ]
+        profile = next(iter(offered.matched_profiles), None)
+        draft = single_milestone(run, offered.tools, profile=profile, skills=skills)
+        return self.capabilities.expand(draft)
+
     async def draft(
         self,
         run: RunState,
@@ -188,7 +205,7 @@ class Steps:
                 if direct is not None:
                     return decision, direct
             if decision.tier == "single":
-                return decision, single_milestone(run, list(self.registry))
+                return decision, await self.single(run)
 
         draft = await self.plan(run, memory, history, budget, parent)
         if (
@@ -286,7 +303,8 @@ class Steps:
                         run,
                         mid,
                         memory,
-                        registry=self.registry,
+                        registry=self.capabilities.tools,
+                        capabilities=self.capabilities,
                         store=store,
                         router=self.router,
                         config=self.config,

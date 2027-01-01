@@ -70,6 +70,9 @@ memory into one reply, and giving the planner that job would mix strategy with p
 | INV-13 | An approved call is claimed in a commit before it starts. A claimed call that is not idempotent is never run again by the harness. | `claim`; `RunState.executing` |
 | INV-14 | A plan that needs approval is never committed in a state from which it can start. | `approval_request` and `hold_plan` in the `plan_committed` commit |
 | INV-15 | Only the person who started a run can answer its questions, and answers pass the input guardrails. | Orchestrator; section 23.2 |
+| INV-16 | A profile, a skill or a file can add to the worker's contract and tools, visibly in the plan. It cannot replace the contract or loosen a tool's policy. | `run_worker`; `Capabilities.expand`; `ToolNotes` |
+| INV-17 | A remote tool is IRREVERSIBLE, untrusted and never repeated until the operator declares otherwise. | `McpToolPolicy` |
+| INV-18 | No accepted milestone contradicts a recorded decision. | `conflicts`, checked when a result is committed |
 
 ## 3. Modules
 
@@ -92,7 +95,8 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `runtime.py` | `run_isolated`: the only place a nested `Runner` is built | yes |
 | `rendering.py` | `block(tag, value)` prompt formatting | no |
 | `structured.py` | Structured call with bounded repair | yes |
-| `tools/registry.py` | `Effect`, `ToolSpec`, `ToolRegistry`, action ids | no |
+| `capabilities/tools.py` | `Effect`, `ToolSpec`, `ToolRegistry`, `tool_version` | no |
+| `tools/registry.py` | Re-exports `capabilities/tools.py` under its original name | no |
 | `tools/egress.py` | Argument and destination checks | no |
 | `tools/execution.py` | `execute`: timeout, retry, error capture, idempotency key | no |
 | `approvals.py` | `ApprovalPolicy` and its defaults | no |
@@ -101,6 +105,9 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `guard.py` | `AttemptGuard`: per-attempt budgets and outcome | yes |
 | `tools/governed.py` | `GovernedTool`: policy around one domain tool | yes |
 | `tools/control.py` | `finish_task`, `report_blocked`, `write_artifact`, `read_artifact` | yes |
+| `capabilities/skills.py`, `profiles.py`, `retriever.py` | `SkillSpec`, `AgentProfile`, BM25 and embeddings search | no |
+| `capabilities/catalog.py` | `Capabilities`: everything above, checked and searchable | no |
+| `capabilities/mcp.py`, `capabilities/manifest.py` | MCP servers; loading a directory | yes |
 | `intake.py`, `plan_review.py` | Route a request; criticise, price and compare plans | yes |
 | `planner.py`, `worker.py`, `gate.py`, `synthesizer.py` | One role each | yes |
 | `telemetry.py` | Spans and metrics | no |
@@ -165,6 +172,9 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `plan_confirm_cost_usd` | none | >=0 | A dearer run needs plan approval; needs prices |
 | `confirm_high_risk_plans` | true | | So does a request that intake calls high risk |
 | `estimated_tokens_per_call` | 3000 | >=1 | For the estimate only |
+| `capabilities_dir` | none | | Skills, profiles, MCP servers and tool notes for the CLI |
+| `capability_top_k` | 20 | >=1 | Tools, skills and profiles of each kind shown to the planner |
+| `parallel_policy` | `independent_reads_only` | or `always` | Whether milestones with write tools may overlap others |
 | `log_json` | false | | JSON logs from the CLI |
 
 ## 5. How this maps to ADK
@@ -217,6 +227,16 @@ ADK 1.x. If one turns red after an upgrade, revisit the named section.
 | C19 | `FunctionCallingConfigMode.ANY` reaches the provider as `tool_choice="required"`. | 9.1 |
 | C20 | A **string** `instruction` is templated, so `{x}` is read as a state key. A callable is not. | all agents |
 | C21 | A call to an undeclared tool never runs; the model sees an error. | INV-8 |
+
+MCP rows are in `tests/contract/test_mcp_contract.py`, because they need the `mcp` extra. They run against a
+real server process.
+
+| ID | Fact | Used in |
+|---|---|---|
+| M1 | An MCP tool's declaration carries the server's own JSON Schema. | 24.5 |
+| M2 | `McpTool.run_async` works outside an agent with a stand-in context, and in parallel. | 24.5 |
+| M3 | A failed or refused MCP call is a result with `isError`, not an exception. | 24.5 |
+| M4 | LiteLLM sends a declaration that has only `parameters_json_schema`. | 24.5 |
 
 Consequences every task MUST respect: pass instructions as callables (`lambda _ctx: TEXT`); never write
 `ctx.session.state[...] = ...`; never run a worker with the parent `ctx`.
@@ -440,7 +460,7 @@ Collect **all** errors and raise once, so that one repair can fix everything. Ru
 2. Otherwise there is at least one milestone, and new plus passed is at most `max_milestones`.
 3. Ids match `m[1-9][0-9]{0,3}`, are unique, and are not in `passed` or `retired`.
 4. Dependencies name a milestone in this draft or in `passed`, never itself, and form no cycle.
-5. `allowed_tools` exist in the registry.
+5. `allowed_tools`, `profile` and `skills` exist, and `allowed_tools` covers every skill's `required_tools`.
 6. Artifact names match `[A-Za-z0-9][A-Za-z0-9_-]{0,63}(\.[A-Za-z0-9]{1,8})?`.
 7. Each milestone has at least one criterion, with unique ids.
 8. A `clarifying_question` stands alone, and is allowed only while `max_clarifications` is not used up.
@@ -460,6 +480,8 @@ the process.
 > declare every dependency whose result is needed. Grant only the tools a milestone needs. Write
 > acceptance criteria a sceptical reviewer could check from the output alone; prefer artifact checks to
 > semantic ones. Large or structured output belongs in an artifact.
+> Choose a profile for a milestone when one fits the work, otherwise null. List in skills only those the
+> milestone needs, and grant every tool they require.
 > When a failure block is present, return only the remaining work under new ids. Completed milestones stand
 > and can be depended on. Change the approach; do not reissue the milestone that failed.
 > When a review_issues block is present, return a full corrected plan that settles every issue.
@@ -517,9 +539,9 @@ def action_id(run_id, milestone_id, tool, args) -> str   # sha256, first 32 hex 
 async def execute(spec, args, *, key: str, timeout_s: float) -> dict[str, Any]
 ```
 
-`ToolRegistry(*specs)` MUST reject at start-up: a reserved or duplicate name, a missing docstring, a
-non-async function (it would block every parallel worker), and a WRITE or IRREVERSIBLE tool without
-`idempotent=True`. That flag is the author's promise to pass `idempotency_key()` downstream.
+Section 24.1 lists the descriptive fields of `ToolSpec`. `ToolRegistry(*specs)` MUST reject at start-up: a
+reserved, duplicate or unusable name, a missing description, arguments with no schema, a non-async function (it
+would block every parallel worker), and a local WRITE or IRREVERSIBLE tool without `idempotent=True`. That flag is the author's promise to pass `idempotency_key()` downstream.
 
 `execute` never raises, apart from cancellation. It returns `{"status": "ok", "data": ...}` or
 `{"status": "error", "error": "Type: message"}` (redacted, 500 characters). It retries up to `retries`
@@ -532,7 +554,7 @@ The key stays the same across retries.
 
 1. `guard.admit(...)`, then `check_arguments` (21.3); on denial return `{"status": "denied", "error": reason}`.
 2. Approval is needed if the effect is IRREVERSIBLE, or if it is WRITE and the attempt is **tainted**
-   (section 15). If so, set outcome `NEEDS_APPROVAL` with a `PendingAction` and return
+   (section 15) or the tool is not idempotent. If so, set outcome `NEEDS_APPROVAL` with a `PendingAction` and return
    `{"status": "approval_required"}` **without running the tool**. An action already denied or completed in
    this run is denied instead, so a worker cannot prompt for it for ever.
 3. If `untrusted_output`, mark the attempt tainted.
@@ -557,6 +579,8 @@ Every call appends a `ToolCallRecord`. The ledger holds hashes, not arguments or
   cannot be done as written. Without it, a stuck model tends to claim success. Sets `BLOCKED`.
 - **`ask_user(question: str)`** stops the attempt with `NEEDS_INPUT`. It exists only while questions are left,
   and must be the only call in its turn.
+- **`record_decision(key: str, value: str, rationale: str)`** exists when the plan has more than one milestone
+  (24.4). At most 10 for each attempt, 500 characters for each field.
 - **`write_artifact(name: str, content: str)`** accepts only names in `expected_artifacts`.
 - **`read_artifact(name: str, offset: int)`** pages through ancestors' artifacts, spilled observations
   and the worker's own files.
@@ -636,6 +660,8 @@ Rules:
 
 - Tasks receive a snapshot and return values. They never mutate `RunState` or yield events.
 - `active_seconds` is updated with a monotonic clock before each commit.
+- With `parallel_policy = independent_reads_only`, a milestone that may use a WRITE or IRREVERSIBLE tool runs
+  alone. Milestones start in plan order, so later readers cannot hold up a writer for ever.
 - A failed milestone does not stop independent branches. Let them finish, then settle.
 - `RoleFailed` from the planner or synthesizer adds its tokens and fails the run.
 - On failure, the reply is a fixed template naming the reason, not model prose, so a failure can never
@@ -1013,3 +1039,71 @@ estimate is over `plan_confirm_cost_usd`, or when the risk is high. The approval
 action of a tool called `harness:plan`, so roles, four eyes and expiry apply. The id is a hash of the plan.
 `/resume` refreshes an expired request and drops the approvals it had. An approved price covers later replans up to
 the same total. A high-risk run asks again for each new plan.
+
+## 24. Capabilities
+
+`Capabilities(tools, skills=, profiles=, embedder=)` is checked when it is built: every name that a skill or a
+profile mentions must exist. `build_app` takes either `capabilities` or a plain `registry`.
+
+### 24.1 Tool metadata
+
+| `ToolSpec` field | Default | Who sees it |
+|---|---|---|
+| `name`, `description`, `args_schema` | from the function | planner (first line), worker, approver's version hash |
+| `when_not_to_use`, `cost_hint`, `latency_hint` | empty | planner; the first also the worker |
+| `examples` | empty | worker |
+| `domain_tags` | empty | search only |
+| `owner`, `version`, `source` | empty, empty, `local` | people; `version` is part of the hash |
+
+`tool_version` covers the name, description and schema, so a pending approval lapses when what was described changes.
+
+### 24.2 Skills and profiles
+
+A skill is instructions for a kind of work. The planner sees its name, summary and required tools. A worker sees
+the full text only when its milestone lists the skill, and opens the files beside it with
+`read_artifact("skills/<skill>/<file>")`. Files are read when needed, limited to 200 kB, and may not link outside
+the skill's directory.
+
+A profile is a role: an instruction, and optionally models for each attempt, default tools and skills, and its own
+`max_iterations` (1..25). The worker's instruction is always the harness contract first, then `<profile>`, then a
+`<skill>` block for each skill. A profile's models take precedence over the router, and need prices when a cost
+limit is set. `expand` writes a profile's defaults into the milestone before validation, so the plan that is stored
+and approved names every grant.
+
+### 24.3 Search (`retriever.py`)
+
+When there are more than `capability_top_k` of a kind, the planner and intake see the best matches for the goal, the
+answers and the last failure. Ranking is BM25. With an `Embedder`, reciprocal rank fusion combines both rankings; if
+the embedder fails, BM25 is used alone. Tools that an offered skill or profile needs are always added. For the single
+tier, the best profile and up to three skills are chosen without a model, and only if they share a word with the goal.
+
+### 24.4 Decisions
+
+Milestones cannot see each other, so parallel ones can make choices that do not fit together. A worker records
+such a choice. When its milestone passes, the decision joins `RunState.decisions` in the same commit, and every later
+brief and replan shows it. If a milestone passes its gate but contradicts a standing decision, the commit turns
+the pass into a gate failure that names the decision. The first decision on a key stands for the whole run.
+Decisions carry taint: an attempt that reads a tainted one is tainted.
+
+### 24.5 MCP servers
+
+`open_mcp(servers)` connects, lists the tools and yields a `ToolSpec` for each, named `<server>_<tool>` so that no
+server can take another tool's name. Every call goes through `GovernedTool`. The operator declares the policy for each tool:
+effect, idempotence, hosts and the rest. Hints from the server are ignored, and its descriptions are cut to 1000
+characters. They still reach the prompts, so declare your own `description` for a server you do not control. A policy
+for a tool that does not exist stops the start, because it is probably a typo.
+
+A remote tool that is not declared idempotent needs approval for every WRITE, may not have retries, and is not
+repeated after a crash (INV-13). Connections stay open while the context does.
+
+### 24.6 Directory format
+
+```text
+tools.yaml              notes on Python tools. It cannot change an effect or a limit.
+profiles/<name>.yaml    one AgentProfile
+skills/<name>/SKILL.md  front matter: name, description, required_tools, version. Other files are resources.
+mcp.yaml                a list of servers: command, args, env or url, headers; and tools
+```
+
+`${NAME}` in `mcp.yaml` is replaced from the environment. A missing variable, an unknown field or an unknown name
+stops the start.

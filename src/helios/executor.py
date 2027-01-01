@@ -3,7 +3,6 @@
 import asyncio
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from uuid import uuid4
 
 from helios.contracts import WAITING_STATUSES, Command, RunState, RunStatus
@@ -150,8 +149,8 @@ class QueueWorker:
             await self._queue.finish(job)
         finally:
             keep.cancel()
-            with suppress(asyncio.CancelledError):
-                await keep
+            # Not ``suppress``: that would also swallow a cancel of this worker.
+            await asyncio.gather(keep, return_exceptions=True)
         return True
 
     async def _keep(self, job: Job, work: asyncio.Task[None]) -> None:

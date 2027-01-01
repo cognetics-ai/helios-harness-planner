@@ -15,6 +15,8 @@ from typing import Any, cast
 
 from helios.app import build_app
 from helios.audit import JsonlAuditSink, verify_audit_log
+from helios.capabilities.catalog import Capabilities
+from helios.capabilities.manifest import open_capabilities
 from helios.config import HarnessConfig
 from helios.contracts import PendingAction, RunStatus
 from helios.executor import QueueExecutor, QueueWorker
@@ -64,13 +66,13 @@ async def _identify(
 
 
 def _build_service(
-    args: argparse.Namespace,
     config: HarnessConfig,
     storage: Storage,
+    capabilities: Capabilities,
     authenticator: Authenticator | None = None,
 ) -> HarnessService:
     app = build_app(
-        registry=_load_registry(args.tools),
+        capabilities=capabilities,
         config=config,
         signals=storage.stores,
         quota=storage.stores,
@@ -86,9 +88,14 @@ def _build_service(
     )
 
 
-async def _user_command(args: argparse.Namespace, config: HarnessConfig, storage: Storage) -> int:
+async def _user_command(
+    args: argparse.Namespace,
+    config: HarnessConfig,
+    storage: Storage,
+    capabilities: Capabilities,
+) -> int:
     caller, credential, authenticator = await _identify(args, config)
-    service = _build_service(args, config, storage, authenticator)
+    service = _build_service(config, storage, capabilities, authenticator)
     user_id: str = args.owner or caller
     session_id: str = args.session
 
@@ -237,9 +244,12 @@ async def _until_stopped(work: Coroutine[Any, Any, None]) -> None:
 
 
 async def _operator_command(
-    args: argparse.Namespace, config: HarnessConfig, storage: Storage
+    args: argparse.Namespace,
+    config: HarnessConfig,
+    storage: Storage,
+    capabilities: Capabilities,
 ) -> int:
-    service = _build_service(args, config, storage)
+    service = _build_service(config, storage, capabilities)
     if args.command == "cleanup":
         cutoff = time.time() - config.artifact_retention_days * 86400
         deleted = await delete_old_artifacts(
@@ -273,10 +283,18 @@ async def _run(args: argparse.Namespace) -> int:
     config = HarnessConfig()
     if config.log_json:
         configure_logging()
-    async with open_storage(config, db_url=args.db) as storage:
+    # Only a command that may run tools connects to MCP servers.
+    idle = args.command in ("status", "cancel", "cleanup") or (
+        config.executor == "queue" and args.command != "worker"
+    )
+    directory = None if idle else config.capabilities_dir
+    async with (
+        open_storage(config, db_url=args.db) as storage,
+        open_capabilities(_load_registry(args.tools), directory) as capabilities,
+    ):
         if args.command in _USER_COMMANDS:
-            return await _user_command(args, config, storage)
-        return await _operator_command(args, config, storage)
+            return await _user_command(args, config, storage, capabilities)
+        return await _operator_command(args, config, storage, capabilities)
 
 
 def _parser() -> argparse.ArgumentParser:

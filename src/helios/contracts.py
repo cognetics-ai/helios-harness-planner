@@ -41,6 +41,8 @@ class MilestoneSpec(Wire):
     allowed_tools: list[str]
     expected_artifacts: list[str]
     acceptance_criteria: list[Criterion]
+    profile: str | None = None
+    skills: list[str] = Field(default_factory=list)
 
 
 class PlanDraft(Wire):
@@ -151,6 +153,16 @@ class PlanEstimate(Record):
     cost_usd: float | None
 
 
+class Decision(Record):
+    """A choice that other milestones must follow, such as a name or a format."""
+
+    key: str
+    value: str
+    rationale: str
+    milestone_id: str
+    tainted: bool = False
+
+
 class OutcomeStatus(StrEnum):
     FINISHED = auto()
     BLOCKED = auto()
@@ -168,6 +180,7 @@ class WorkerOutcome(Record):
     ledger: list[ToolCallRecord] = Field(default_factory=list)
     pending: PendingAction | None = None
     question: str = ""
+    decisions: list[Decision] = Field(default_factory=list)
     detail: str = ""
     turns: int = 0
     tokens: int = 0
@@ -250,6 +263,8 @@ class RunState(Record):
     questions_asked: int = 0
     pending_plan: PendingAction | None = None
     approved_cost_usd: float = 0.0
+    # Only from milestones that passed. The first decision on a key stands.
+    decisions: list[Decision] = Field(default_factory=list)
     command_id: str = ""  # the job that started the run
     last_command_id: str = ""
 

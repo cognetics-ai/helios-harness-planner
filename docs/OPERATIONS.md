@@ -31,6 +31,8 @@ registry.
 | `HELIOS_SCOPE_DESCRIPTION` | One or two sentences on what this deployment is for. Requests outside it are turned away. |
 | `HELIOS_MAX_CLARIFICATIONS` | Questions a run may ask the user. `0` turns them off. |
 | `HELIOS_PLAN_CONFIRM_COST_USD`, `HELIOS_CONFIRM_HIGH_RISK_PLANS`, `HELIOS_ESTIMATED_TOKENS_PER_CALL` | When a person has to accept a plan before it starts. |
+| `HELIOS_CAPABILITIES_DIR`, `HELIOS_CAPABILITY_TOP_K` | The directory with skills, profiles, MCP servers and tool notes, and how many of each the planner sees. |
+| `HELIOS_PARALLEL_POLICY` | `independent_reads_only` runs milestones with write tools alone. `always` allows overlap. |
 | `HELIOS_MAX_GOAL_CHARS`, `HELIOS_GUARDRAIL_MODEL`, `HELIOS_GUARDRAIL_MODEL_ENABLED`, `HELIOS_REDACT_RESULTS` | Input and output guardrails. |
 
 See [the configuration module](../src/helios/config.py) for defaults and bounds.
@@ -111,6 +113,26 @@ Workers and sweepers stop on SIGTERM. A run that is cut short is picked up once 
 
 If an approved call is recorded with the result `unknown`, the process died while the tool was running and
 the tool is not idempotent. Check the downstream system by hand. Helios does not repeat the call.
+
+## Skills, profiles and MCP servers
+
+[The demo directory](../apps/helios_app/capabilities) shows the format. Treat the directory as code: its text goes into
+prompts, so review changes to it. From Python, `open_capabilities(registry, directory)` returns what to pass to
+`build_app(capabilities=...)`. MCP servers need `pip install 'helios-harness[mcp]'`.
+
+```yaml
+# mcp.yaml
+- name: crm
+  url: https://crm.example.com/mcp
+  headers: {Authorization: "Bearer ${CRM_TOKEN}"}
+  include_undeclared: false
+  tools:
+    find_customer: {effect: read}
+    update_customer: {effect: write, idempotent: true, description: Replace one field of a customer record.}
+```
+
+Each process that runs tools opens its own connections: the worker, the sweeper, and the CLI when it runs inline. Tools
+that `tools` does not name need two approvals in production, or are left out with `include_undeclared: false`.
 
 ## Waiting for people
 
