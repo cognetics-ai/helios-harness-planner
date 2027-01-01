@@ -1,7 +1,11 @@
 """Run an agent in a session that lasts for one invocation."""
 
-from contextlib import aclosing
+from collections.abc import Iterator
+from contextlib import aclosing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from time import monotonic
+from typing import Protocol
 
 from google.adk.agents import LlmAgent, RunConfig
 from google.adk.agents.callback_context import CallbackContext
@@ -14,6 +18,29 @@ from google.genai import types
 
 from helios.errors import HarnessFault, classify, describe
 from helios.redaction import redact
+
+
+class Meter(Protocol):
+    """Receives the usage of every model call made inside ``metered``."""
+
+    def exhausted(self) -> str | None: ...
+
+    def record(
+        self, model: str, usage: types.GenerateContentResponseUsageMetadata, seconds: float
+    ) -> None: ...
+
+
+_meter: ContextVar[Meter | None] = ContextVar("helios_meter", default=None)
+
+
+@contextmanager
+def metered(meter: Meter) -> Iterator[None]:
+    """Charge model calls made in this context, including in guardrails the host supplied."""
+    token = _meter.set(meter)
+    try:
+        yield
+    finally:
+        _meter.reset(token)
 
 
 @dataclass(frozen=True)
@@ -38,6 +65,10 @@ async def run_isolated(agent: LlmAgent, message: str, *, max_llm_calls: int) -> 
         nonlocal provider_error
         provider_error = error
 
+    meter = _meter.get()
+    if meter is not None and (reason := meter.exhausted()):
+        return IsolatedResult(text="", tokens=0, error=reason)
+    model_name = agent.model if isinstance(agent.model, str) else agent.model.model
     agent.on_model_error_callback = remember
     try:
         service = InMemorySessionService()
@@ -51,10 +82,14 @@ async def run_isolated(agent: LlmAgent, message: str, *, max_llm_calls: int) -> 
                     new_message=types.Content(role="user", parts=[types.Part(text=message)]),
                     run_config=RunConfig(max_llm_calls=max_llm_calls),
                 )
+                waiting_since = monotonic()
                 async with aclosing(events) as stream:
                     async for event in stream:
+                        seconds, waiting_since = monotonic() - waiting_since, monotonic()
                         if event.usage_metadata is not None:
                             tokens += event.usage_metadata.total_token_count or 0
+                            if meter is not None:
+                                meter.record(model_name, event.usage_metadata, seconds)
                         if event.error_code:
                             # ADK reports a model exception as an event before raising it.
                             if provider_error is not None:

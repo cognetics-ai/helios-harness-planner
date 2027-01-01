@@ -21,12 +21,16 @@ from tests.support.scripted_llm import Turn, text
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _IMPORT_ROWS = (
+    ("errors",),
     ("config",),
     ("contracts",),
     ("planning",),
     ("transitions",),
+    ("leases",),
+    ("budget",),
+    ("stores", "sqlstores"),
     ("redaction",),
-    ("errors",),
+    ("logging",),
     ("artifacts",),
     ("models",),
     ("runtime",),
@@ -45,6 +49,8 @@ _IMPORT_ROWS = (
     ("audit",),
     ("orchestrator",),
     ("service",),
+    ("executor", "storage"),
+    ("sweeper",),
     ("app", "cli"),
 )
 

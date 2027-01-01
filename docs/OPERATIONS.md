@@ -18,6 +18,13 @@ registry.
 | `HELIOS_MILESTONE_TIMEOUT_S`, `HELIOS_TOOL_TIMEOUT_S`, `HELIOS_MODEL_TIMEOUT_S`, `HELIOS_MODEL_RETRIES` | Attempt, tool and provider timeouts and provider retries. Set tool retries on each `ToolSpec`. |
 | `HELIOS_MAX_OBSERVATION_CHARS`, `HELIOS_MAX_SUMMARY_CHARS`, `HELIOS_MAX_HISTORY` | Limits for observations, summaries and retained history. Set history to `0` to disable retention. |
 
+| `HELIOS_MAX_ATTEMPT_TOKENS`, `HELIOS_MAX_RUN_COST_USD`, `HELIOS_MODEL_PRICES` | Live token and dollar limits. A cost limit needs a price for every configured model, for example `{"openai/gpt-6-luna": {"input": 1, "output": 4}}` with your provider's real prices. |
+| `HELIOS_TENANT_DAILY_TOKENS`, `HELIOS_TENANT_DAILY_COST_USD` | Limits for each tenant and UTC day. |
+| `HELIOS_DB_URL`, `HELIOS_ARTIFACT_URL` | `postgresql+asyncpg://...` and `s3://BUCKET/PREFIX`, `gs://BUCKET` or `file:///PATH`. |
+| `HELIOS_LEASE_TTL_S`, `HELIOS_LEASE_HEARTBEAT_S`, `HELIOS_CANCEL_POLL_S`, `HELIOS_MAX_RECOVERIES` | How fast a dead process is noticed and a cancel takes effect. |
+| `HELIOS_EXECUTOR` | `queue` makes the CLI queue commands for `helios worker`. |
+| `HELIOS_MAX_ARTIFACT_BYTES`, `HELIOS_ARTIFACT_RETENTION_DAYS` | Artifact size and age. |
+| `HELIOS_LOG_JSON` | JSON logs on standard error. |
 | `HELIOS_ENV` | `prod` by default. `dev` lets one local person approve their own requests. |
 | `HELIOS_APPROVAL_TTL_S`, `HELIOS_APPROVAL_ROLES`, `HELIOS_WRITE_APPROVALS`, `HELIOS_IRREVERSIBLE_APPROVALS`, `HELIOS_FOUR_EYES` | Who may approve what, how many people it takes and how long a request stays valid. |
 | `HELIOS_AUDIT_PATH` | The JSONL audit log that the CLI writes. Pass any `AuditSink` to `HarnessService`. |
@@ -46,43 +53,66 @@ least as long as session records can refer to them. Keep the bucket and the sess
 available to every replica. [ADK artifact services](https://adk.dev/artifacts/) describes the
 storage interface and alternative backends.
 
-Wire both services into the application's `HarnessService`. In this example `DATABASE_URL` and
-`ARTIFACT_BUCKET` are read by the host application.
+`open_storage` opens the sessions, artifacts and shared tables that the configuration names. Use one
+`Telemetry` and one service for each process.
 
 ```python
-import os
-
-from google.adk.artifacts.gcs_artifact_service import GcsArtifactService
-from google.adk.sessions import DatabaseSessionService
+from collections.abc import AsyncIterator
 
 from helios.app import build_app
-from helios.service import HarnessService
+from helios.config import HarnessConfig
+from helios.service import Authenticator, HarnessEvent, HarnessService
+from helios.storage import open_storage
 from helios.tools.registry import ToolRegistry
 
 
-async def run_goal(registry: ToolRegistry, user_id: str, session_id: str, goal: str) -> None:
-    artifacts = GcsArtifactService(bucket_name=os.environ["ARTIFACT_BUCKET"])
-    async with DatabaseSessionService(db_url=os.environ["DATABASE_URL"]) as sessions:
+async def run_goal(
+    registry: ToolRegistry, authenticator: Authenticator, token: str, session_id: str, goal: str
+) -> AsyncIterator[HarnessEvent]:
+    config = HarnessConfig()
+    async with open_storage(config) as storage:
         service = HarnessService(
-            build_app(registry=registry), session_service=sessions, artifact_service=artifacts
+            build_app(
+                registry=registry, config=config, signals=storage.stores, quota=storage.stores
+            ),
+            session_service=storage.sessions,
+            artifact_service=storage.artifacts,
+            authenticator=authenticator,
+            signals=storage.stores,
+            index=storage.stores,
         )
-        async for event in service.start(user_id=user_id, session_id=session_id, goal=goal):
-            print(event.type)
+        user = await authenticator(token)
+        async for event in service.start(
+            user_id=user.id, session_id=session_id, goal=goal, actor=token
+        ):
+            yield event
 ```
 
 Pass an `Authenticator` to `HarnessService`. It turns the credential given as `actor` into a verified id,
 roles and tenant. Without one, production mode refuses every approval. Never let a client set ADK's
 `state_delta` directly: it carries the harness command. Check the audit log with
-`helios audit-verify PATH`, and store its last hash somewhere the writer cannot change. Serialize commands per
-session. For side-effecting tools, use the provided idempotency key to deduplicate requests in the
+`helios audit-verify PATH`, and store its last hash somewhere the writer cannot change. A command
+for a session that another process is driving raises `SessionBusy` and changes nothing. For side-effecting tools, use the provided idempotency key to deduplicate requests in the
 downstream system. A crash between the call and its commit can cause another delivery with the
 same key.
 
+## Processes
+
+| Command | Run it |
+| --- | --- |
+| `helios sweeper --tools MODULE:FACTORY` | Always, on one or more replicas. It resumes runs whose process died, within about `HELIOS_LEASE_TTL_S` plus `--interval`. |
+| `helios worker --tools MODULE:FACTORY` | With `HELIOS_EXECUTOR=queue`. Add replicas for throughput; each runs one command at a time. |
+| `helios cleanup --tools MODULE:FACTORY` | Daily. It deletes old artifacts, finished jobs and cancel requests. |
+
+Workers and sweepers stop on SIGTERM. A run that is cut short is picked up once its lease expires.
+
+If an approved call is recorded with the result `unknown`, the process died while the tool was running and
+the tool is not idempotent. Check the downstream system by hand. Helios does not repeat the call.
+
 ## Monitoring
 
-Pass configured OpenTelemetry SDK tracer and meter providers to `Telemetry` and assign it to
-the app's orchestrator at startup. Helios emits no telemetry through this class with the default
-no-op providers. Export operational metadata and usage. Keep goals, summaries, arguments and
+Install an OpenTelemetry SDK in the process, or pass providers to `Telemetry` and that to `build_app`.
+Without an SDK nothing is emitted. Export operational metadata and usage. Keep goals, summaries, arguments and
 observations out of telemetry and logs, including in any separate ADK instrumentation.
 
 | Signal | What to alert on |
@@ -91,7 +121,11 @@ observations out of telemetry and logs, including in any separate ADK instrument
 | Attempt budget exhaustion | Track `helios.attempts` with `outcome=budget_exhausted` as a share of all attempts. Inspect milestone scope and repeated calls when it rises. |
 | Gate rejection rate | Track the share of `helios.gate` spans with `helios.outcome=failed`. Watch `error` separately for verifier or artifact service failures. |
 | Tokens per successful run | Use `helios.tokens` on successful `helios.run` spans. Check the `helios.tokens` counter by role to locate growth. |
-| Approval wait | Measure elapsed wall time in the host from `approval_required` until the last pending decision. Alert on aged pending actions. `helios.run.duration` measures active run time. |
+| Approval wait | `helios.approval.wait` is the time from request to decision. Alert on old pending actions as well, which have no decision yet. |
+| Cost | `helios.cost` by role and model, and `helios.run.cost` for successful runs. |
+| Model latency | `helios.model.duration` by role and model. |
+| Gate quality | `helios.gate.criteria` by kind and result. |
+| Recoveries and faults | Alert on any `helios.harness_faults`. A rise in `helios.recoveries` means processes are dying. |
 | Terminal failures and tool denials | Track `helios.runs` with `status=failed` and increases in `helios.denials`. Use outcome metadata to distinguish budget pressure from approval policy. |
 
 Keep run and milestone IDs in traces. Use role, status and outcome for metric dimensions.
@@ -109,8 +143,8 @@ Keep run and milestone IDs in traces. Use role, status and outcome for metric di
 | Gate rejects output | Passes gate feedback to a retry, then replans if attempts run out. | Inspect the criterion, evidence and artifact. Correct the plan or worker output and rerun. |
 | Invalid plan or verdict | Requests a correction containing the validation error, within `HELIOS_MAX_REPAIRS`. | Check the model's structured-output support and the plan or verdict error. |
 | Provider outage | LiteLLM retries within `HELIOS_MODEL_RETRIES`, then the attempt errors or the run fails. | Check provider health, credentials and quota. Retry after recovery or configure an available model. |
-| Process crash | Resumes from persisted state. Interrupted attempts count toward `HELIOS_MAX_ATTEMPTS`. | Resume the same session with its original artifact storage. If an approved call was interrupted before commit, review the pending action before resubmitting that decision. |
-| Two session writers | Reports a stale write as `SessionBusy`. | Stop the competing writer, refresh state and submit a command appropriate for the current status. |
+| Process crash | The sweeper resumes from persisted state. Interrupted attempts count toward `HELIOS_MAX_ATTEMPTS`. | Keep the sweeper running. To take over sooner, use `helios resume --force` once you know the process is dead. |
+| Two session writers | Raises `SessionBusy`. | Wait for the live run, cancel it, or retry later. |
 | Run token or time limit | Fails the run and reports which budget was exhausted. | Reduce the scope of the work or set a budget appropriate for a new run. |
 
 ## Live evaluation

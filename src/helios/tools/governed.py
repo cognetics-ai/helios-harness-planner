@@ -21,6 +21,14 @@ from helios.tools.execution import action_id, args_sha256, execute
 from helios.tools.registry import Effect, ToolSpec, tool_version
 
 
+def fit(text: str, limit: int) -> str:
+    """Cut text to a storable size. The worker is told where it was cut."""
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    return data[:limit].decode("utf-8", errors="ignore") + "\n[cut: the output was too large]"
+
+
 async def render_observation(
     data: object, *, untrusted: bool, limit: int, spill: Callable[[str], Awaitable[str]]
 ) -> dict[str, Any]:
@@ -137,7 +145,7 @@ class GovernedTool(BaseTool):
             async def spill(text: str) -> str:
                 name = f"call{call_number}.txt"
                 self._guard.artifacts[name] = await self._store.put(
-                    f"{self._scope}.obs", name, text
+                    f"{self._scope}.obs", name, fit(text, self._config.max_artifact_bytes)
                 )
                 return name
 

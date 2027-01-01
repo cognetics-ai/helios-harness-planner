@@ -200,6 +200,14 @@ def attach_result(
     return updated
 
 
+def claim(run: RunState, record: ApprovalRecord) -> RunState:
+    """Record that an approved call is about to start. Committed before the call is made."""
+    _awaiting(run, record.action_id)
+    updated = run.model_copy(deep=True)
+    updated.executing = record.model_copy(deep=True)
+    return updated
+
+
 def decide(run: RunState, record: ApprovalRecord, note: str) -> RunState:
     milestone_id = _awaiting(run, record.action_id)
     updated = run.model_copy(deep=True)
@@ -207,6 +215,8 @@ def decide(run: RunState, record: ApprovalRecord, note: str) -> RunState:
     if milestone.pending is not None:
         updated.approvals.extend(milestone.pending.approvals)
     milestone.pending = None
+    if updated.executing is not None and updated.executing.action_id == record.action_id:
+        updated.executing = None
     milestone.carryover.append(note)
     milestone.status = MilestoneStatus.PENDING
     updated.approvals.append(record.model_copy(deep=True))
@@ -231,4 +241,9 @@ def fail(run: RunState, reason: str) -> RunState:
     updated = run.model_copy(deep=True)
     updated.status = RunStatus.FAILED
     updated.failure = reason
+    if updated.executing is not None:
+        # The call started and nobody saw it end.
+        updated.executing.result = "unknown"
+        updated.approvals.append(updated.executing)
+        updated.executing = None
     return updated

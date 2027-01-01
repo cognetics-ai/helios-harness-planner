@@ -1,6 +1,7 @@
 """Track and enforce the budgets for one worker attempt."""
 
 from collections import Counter
+from collections.abc import Callable
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_request import LlmRequest
@@ -15,7 +16,13 @@ _CLOSING_NOTICE = "Budget used. Call finish_task or report_blocked now."
 
 
 class AttemptGuard:
-    def __init__(self, config: HarnessConfig, *, tainted: bool = False) -> None:
+    def __init__(
+        self,
+        config: HarnessConfig,
+        *,
+        tainted: bool = False,
+        run_exhausted: Callable[[], str | None] = lambda: None,
+    ) -> None:
         self._config = config
         self._outcome: WorkerOutcome | None = None
         self._identical_calls: Counter[tuple[str, str]] = Counter()
@@ -23,12 +30,20 @@ class AttemptGuard:
         self.ledger: list[ToolCallRecord] = []
         self.artifacts: dict[str, ArtifactRef] = {}
         self.turns = 0
+        self.tokens = 0
+        self._run_exhausted = run_exhausted
+        self._stop_reason: str | None = None
         self.tool_calls = 0
         self.calls_in_turn = 0
 
     @property
     def closing(self) -> bool:
-        return self.turns > self._config.max_iterations
+        return self.turns > self._config.max_iterations or self._stop_reason is not None
+
+    def _spent(self) -> str | None:
+        if self.tokens >= self._config.max_attempt_tokens:
+            return "attempt token budget exhausted"
+        return self._run_exhausted()
 
     @property
     def outcome(self) -> WorkerOutcome | None:
@@ -41,8 +56,21 @@ class AttemptGuard:
     def before_model(
         self, callback_context: CallbackContext, llm_request: LlmRequest
     ) -> LlmResponse | None:
-        if self._outcome is None and self.closing:
-            self.finish(WorkerOutcome(status=OutcomeStatus.BUDGET_EXHAUSTED, turns=self.turns))
+        if self._outcome is None:
+            if not self.closing:
+                # Out of tokens: this turn becomes the closing turn, so that the work is reported.
+                self._stop_reason = self._spent()
+                exhausted = self._stop_reason is not None and self.turns == 0
+            else:
+                exhausted = True
+            if exhausted:
+                self.finish(
+                    WorkerOutcome(
+                        status=OutcomeStatus.BUDGET_EXHAUSTED,
+                        turns=self.turns,
+                        detail=self._stop_reason or "",
+                    )
+                )
         if self._outcome is not None:
             return LlmResponse(
                 content=types.Content(role="model", parts=[types.Part(text="[halted by harness]")])
@@ -65,6 +93,8 @@ class AttemptGuard:
         return None
 
     def after_model(self, callback_context: CallbackContext, llm_response: LlmResponse) -> None:
+        if llm_response.usage_metadata is not None:
+            self.tokens += llm_response.usage_metadata.total_token_count or 0
         if not llm_response.partial:
             parts = llm_response.content.parts if llm_response.content is not None else None
             self.calls_in_turn = sum(part.function_call is not None for part in parts or ())

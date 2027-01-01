@@ -3,14 +3,15 @@ import os
 from collections.abc import Iterator
 
 import pytest
+from google.adk.telemetry import tracing
 from opentelemetry import metrics, trace
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import Histogram, InMemoryMetricReader, Sum
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from helios.config import HarnessConfig
+from helios.config import HarnessConfig, ModelPrice
 from helios.telemetry import Telemetry
 from helios.tools.registry import Effect, ToolRegistry, ToolSpec
 from tests.e2e.test_success import _answer, _finish, _milestone, _pass, _plan, _state
@@ -59,15 +60,21 @@ async def test_span_tree_for_a_run(
 
     run = _state(events[-1])
     items = exporter.get_finished_spans()
-    assert len(items) == 4
+    assert len(items) == 5
     spans = {span.name: span for span in items}
-    assert set(spans) == {"helios.run", "helios.plan", "helios.milestone", "helios.gate"}
+    assert set(spans) == {
+        "helios.run",
+        "helios.plan",
+        "helios.milestone",
+        "helios.gate",
+        "helios.synthesis",
+    }
     root = spans["helios.run"]
     plan = spans["helios.plan"]
     milestone = spans["helios.milestone"]
     gate = spans["helios.gate"]
     assert root.parent is None
-    assert plan.parent == milestone.parent == root.context
+    assert plan.parent == milestone.parent == spans["helios.synthesis"].parent == root.context
     assert gate.parent == milestone.context
     for span in items:
         assert span.attributes is not None
@@ -142,7 +149,8 @@ async def test_metrics_are_counted(
     assert isinstance(duration, Histogram)
     assert sum(point.count for point in duration.data_points) == 1
     assert all(
-        set(point.attributes) <= {"role", "status", "outcome"}
+        set(point.attributes)
+        <= {"role", "status", "outcome", "model", "kind", "result", "decision"}
         for instrument in instruments.values()
         for point in instrument.data_points
     )
@@ -197,3 +205,91 @@ async def test_noop_without_an_sdk() -> None:
     assert _answer(events[-1]) == "Plain answer"
     assert trace.get_tracer_provider() is tracer_provider
     assert metrics.get_meter_provider() is meter_provider
+
+
+async def test_adk_spans_nest_under_the_helios_step_that_caused_them(
+    capture: tuple[Telemetry, InMemorySpanExporter, InMemoryMetricReader],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    telemetry, exporter, _ = capture
+    # What ADK's tracer resolves to once the host installs a global provider.
+    monkeypatch.setattr(tracing.tracer, "_real_tracer", telemetry._tracer, raising=False)
+    harness = Harness(
+        planner=[_plan(_milestone("m1"))],
+        workers={"m1": [_finish("Done")]},
+        verifier=[_pass()],
+        synthesizer=[text("Done")],
+    )
+    harness.agent.telemetry = telemetry
+
+    await harness.run("Go")
+
+    spans = {span.context.span_id: span for span in exporter.get_finished_spans()}
+
+    def owner(span: ReadableSpan) -> str:
+        while span.parent is not None:
+            span = spans[span.parent.span_id]
+            if span.name.startswith("helios."):
+                return span.name
+        return "none"
+
+    owners = {
+        role: owner(span)
+        for span in spans.values()
+        for role in ("planner", "worker", "verifier", "synthesizer")
+        if span.name == f"invoke_agent {role}"
+    }
+    assert owners == {
+        "planner": "helios.plan",
+        "worker": "helios.milestone",
+        "verifier": "helios.gate",
+        "synthesizer": "helios.synthesis",
+    }
+
+
+async def test_cost_criteria_and_approval_metrics(
+    capture: tuple[Telemetry, InMemorySpanExporter, InMemoryMetricReader],
+) -> None:
+    telemetry, _, reader = capture
+
+    async def publish() -> str:
+        """Publish."""
+        return "ok"
+
+    config = HarnessConfig(
+        model_prices={
+            name: ModelPrice(input=1, output=1) for name in ("scripted", "scripted_worker")
+        }
+    )
+    harness = Harness(
+        planner=[_plan(_milestone("m1", tool="publish"))],
+        workers={"m1": [call(("publish", {})), _finish("Done")]},
+        verifier=[_pass()],
+        synthesizer=[text("Done")],
+        registry=ToolRegistry(ToolSpec(publish, Effect.IRREVERSIBLE, idempotent=True)),
+        config=config,
+    )
+    harness.agent.telemetry = telemetry
+
+    paused = await harness.run("Go")
+    (action,) = paused[-1].custom_metadata["helios"]["actions"]
+    events = await harness.run(f"/approve {action['action_id']}")
+
+    run = _state(events[-1])
+    assert run.tokens == 75 and run.cost_usd == pytest.approx(75 / 1_000_000)
+    data = reader.get_metrics_data()
+    assert data is not None
+    points = {
+        metric.name: list(metric.data.data_points)
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    assert sum(point.value for point in points["helios.cost"]) == pytest.approx(run.cost_usd)
+    (criterion,) = points["helios.gate.criteria"]
+    assert dict(criterion.attributes) == {"kind": "semantic", "result": "passed"}
+    (wait,) = points["helios.approval.wait"]
+    assert dict(wait.attributes) == {"decision": "approved"} and wait.count == 1
+    assert sum(point.count for point in points["helios.model.duration"]) == 5
+    (cost,) = points["helios.run.cost"]
+    assert cost.sum == pytest.approx(run.cost_usd)

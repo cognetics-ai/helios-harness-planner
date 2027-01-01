@@ -66,6 +66,8 @@ memory into one reply, and giving the planner that job would mix strategy with p
 | INV-9 | After a crash at any commit point, `resume` continues without repeating passed milestones. | Commit before act |
 | INV-10 | Taint never decreases. It passes through retries, approvals, replans and history. | `MilestoneState.tainted`; `RunState.plan_tainted` |
 | INV-11 | A side effect is audited as approved before it runs, and with its result after. | `HarnessService`; section 21.5 |
+| INV-12 | No commit succeeds from a stale session, and no command is stored while another process holds a live lease. | ADK compare-and-swap (C11); `HarnessService.execute` |
+| INV-13 | An approved call is claimed in a commit before it starts. A claimed call that is not idempotent is never run again by the harness. | `claim`; `RunState.executing` |
 
 ## 3. Modules
 
@@ -78,7 +80,11 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `contracts.py` | All Pydantic models and enums | no |
 | `planning.py` | Plan validation, DAG queries | no |
 | `transitions.py` | Pure state machine | no |
+| `leases.py` | Who is driving a run | no |
+| `budget.py` | `RunBudget`: live tokens and dollars | no |
+| `stores.py`, `sqlstores.py` | Cancel signals, quotas, active-run index, job queue | no |
 | `redaction.py` | `redact(text, categories)` | no |
+| `logging.py` | JSON logs | no |
 | `artifacts.py` | `ArtifactStore` over ADK's artifact service | yes |
 | `models.py` | `ModelRouter` | yes |
 | `runtime.py` | `run_isolated`: the only place a nested `Runner` is built | yes |
@@ -97,6 +103,8 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `telemetry.py` | Spans and metrics | no |
 | `orchestrator.py` | The outer loop | yes |
 | `service.py` | `HarnessService`: typed API for applications | yes |
+| `storage.py` | Opens the configured stores; S3 artifacts | yes |
+| `executor.py`, `sweeper.py` | Queue workers; recovery of abandoned runs and cleanup | yes |
 | `app.py`, `cli.py` | `build_app(registry=...)` and a command line | yes |
 
 ## 4. Configuration
@@ -135,6 +143,18 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 | `max_goal_chars` | 20000 | >=1 | Longer goals are blocked |
 | `guardrail_model`, `guardrail_model_enabled` | `openai/gpt-6-luna`, false | | Optional classifier |
 | `redact_results` | credential, financial | | Removed from summaries and replies |
+| `max_attempt_tokens` | 100000 | >=1 | One worker attempt |
+| `max_run_cost_usd` | none | >0 | Needs a price for every configured model |
+| `model_prices` | empty | | Model name to dollars per million input and output tokens |
+| `tenant_daily_tokens`, `tenant_daily_cost_usd` | none | | Per tenant and UTC day; need a `QuotaStore` |
+| `lease_ttl_s`, `lease_heartbeat_s` | 60, 20 | ttl >= 2 x heartbeat | When a silent run counts as abandoned |
+| `cancel_poll_s` | 1 | >0 | How often a busy run looks for a cancel |
+| `max_recoveries` | 5 | >=0 | Automatic resumes before the run is failed |
+| `executor` | `inline` | `inline`, `queue` | Where the CLI runs commands |
+| `db_url`, `artifact_url` | none | | `dev` defaults to SQLite and files. `prod` has no default. |
+| `max_artifact_bytes` | 5000000 | >=1000 | One artifact |
+| `artifact_retention_days` | 90 | >0 | Used by `helios cleanup` |
+| `log_json` | false | | JSON logs from the CLI |
 
 ## 5. How this maps to ADK
 
@@ -271,10 +291,12 @@ class RunState(Record):
     replans: int = 0; replan_reason: str = ""; tokens: int = 0; active_seconds: float = 0
     approvals: list[ApprovalRecord] = []; final_answer: str = ""; failure: str = ""
     requested_by: str = ""; tenant_id: str | None = None; plan_tainted: bool = False; flags: list[str] = []
+    cost_usd: float = 0; executing: ApprovalRecord | None = None; recoveries: int = 0; command_id: str = ""
 
 class Command(Record):
     kind: Literal["start","resume","approve","deny","cancel"]; action_id: str | None = None
     actor: str = "user"; roles: list[str] = []; tenant_id: str | None = None
+    id: str = ""; automatic: bool = False      # the queue job; set by the sweeper
 ```
 
 The one-line forms above are shorthand. Write them out as normal classes, with `Field(default_factory=...)`
@@ -288,6 +310,7 @@ fills in a `Record`.
 | `harness:run` | `RunState` as JSON |
 | `harness:global_memory` | `{milestone_id: MemoryEntry}` for the current run |
 | `harness:history` | The last `max_history` entries, goal cut to 1000 and answer to 2000 characters |
+| `harness:lease` | `{owner, expires_at}` while a process drives the run, otherwise `None` (22.2) |
 | `harness:command` | A pending `Command`, or `None`. Cleared by the first event of each invocation. |
 
 A milestone passing and its memory entry MUST be committed in the **same** event.
@@ -304,6 +327,9 @@ def apply_plan(run, draft: PlanDraft) -> RunState
 def start_attempt(run, milestone_id: str) -> RunState
 def apply_result(run, milestone_id, outcome: WorkerOutcome, gate: GateDecision | None, *, max_attempts: int) -> RunState
 def settle(run, *, max_replans: int) -> RunState
+def claim(run, record: ApprovalRecord) -> RunState           # sets `executing`
+def add_approval(run, record: ApprovalRecord) -> RunState    # one of several; stays pending
+def attach_result(run, action_id, *, artifacts, tainted) -> RunState
 def decide(run, record: ApprovalRecord, note: str) -> RunState
 def recover(run, *, max_attempts: int) -> RunState
 def fail(run, reason: str) -> RunState
@@ -338,10 +364,11 @@ running, or if no row above matches (a deadlock is a bug, not a state).
 | BUDGET_EXHAUSTED, BLOCKED | | ignored | FAILED at once: fail fast to the planner |
 | NEEDS_APPROVAL | | | AWAITING_APPROVAL; store `pending`; give the attempt back |
 
-All rows add `outcome.tokens` and `gate.tokens` to the run. A milestone out of budget is not retried,
+All rows add `outcome.tokens` and `gate.tokens` to the run. The orchestrator then overwrites the total with
+the live budget, which also counts calls that were cut short (22.1). A milestone out of budget is not retried,
 because repeating the same loop with the same brief rarely helps. The planner should split it.
 
-`decide` clears `pending`, appends `note` to `carryover`, appends the `ApprovalRecord` and returns the
+`decide` clears `pending` and `executing`, appends `note` to `carryover`, appends the `ApprovalRecord` and returns the
 milestone to PENDING. `recover` turns RUNNING into PENDING, or into FAILED when attempts are used up.
 The lost attempt stays counted, so a milestone that kills the process cannot crash-loop forever.
 
@@ -424,7 +451,9 @@ async def run_worker(run: RunState, milestone_id: str, memory: Mapping[str, Memo
 One **iteration** is one model turn: thought, action, observation. An `AttemptGuard` is created per
 attempt and never shared. Its `before_model` callback, in order:
 
-1. If there is no outcome and the closing turn has already been used, set `BUDGET_EXHAUSTED`.
+1. If there is no outcome and the closing turn has already been used, set `BUDGET_EXHAUSTED`. If the
+   attempt's or the run's tokens are used up, this turn becomes the closing turn. If that happens before
+   the first turn, set `BUDGET_EXHAUSTED` at once.
 2. If an outcome is set, return a canned `LlmResponse` ("[halted by harness]"). The loop ends (C5).
 3. Count the turn. If it is turn `max_iterations + 1`, it is the **closing turn**: remove every tool
    declaration except `finish_task` and `report_blocked` (C6) and append "Budget used. Call finish_task or
@@ -591,12 +620,16 @@ custom_metadata = {"helios": {"type": ..., "run_id": ..., "status": ..., **detai
 
 | `type` | Details | `content` |
 |---|---|---|
-| `run_started`, `run_resumed`, `run_settled` | | none |
+| `run_started` | | none |
+| `run_resumed` | `expired`; or `action_id`, `tool`, `decision`, `actor`, `final` | none |
+| `run_settled` | after a decision: `action_id`, `tool`, `decision`, `result` | none |
+| `guardrail_triggered` | `stage`, `action`, `reason` | none |
+| `heartbeat` | only the lease changes; `HarnessService` does not pass it on | none |
 | `plan_committed` | `milestones` | none |
 | `milestone_started` | `milestone_id` | none |
 | `milestone_result` | `milestone_id`, `outcome`, `turns`, `tool_calls` | none |
 | `approval_required` | `actions` | one line per action, with its id |
-| `run_finished` | | the answer, or the failure message |
+| `run_finished` | `cancelled`, or `guardrail` and `guardrail_reason` | the answer, or the failure message |
 | `command_rejected` | | the reason |
 
 Consumers MUST switch on `type`. ADK's `event.is_final_response()` is true for any event without tool
@@ -621,13 +654,15 @@ then gives the bounded observation to a fresh attempt through `carryover`. Long 
 that the attempt can read. A failed call is reported as FAILED, never as done. The worker does not reissue the call,
 because it might reissue a different one. On denial, the next attempt is told not to try again.
 
-**Crash safety.** The approved call runs before its result is committed, so a crash in between repeats it
-on the next `/approve`. It repeats with the same `action_id` as idempotency key, so a downstream system
+**Crash safety.** The call is claimed in a commit, then runs, then its result is committed. After a crash in
+between, `/approve` or `/resume` finds the claim. An idempotent tool runs again. Any other tool does not: its
+result is recorded as `unknown`, and the worker is told to report it as unconfirmed. So is a tool whose
+version has changed. It repeats with the same `action_id` as idempotency key, so a downstream system
 that honours the key acts once. This is at-least-once delivery with deduplication. Exactly-once is not
 possible, and docs MUST NOT claim it.
 
 **Concurrency.** One session has one writer. `DatabaseSessionService` rejects a stale writer (C11), and
-`HarnessService` reports that as `SessionBusy`.
+`HarnessService` reports that as `SessionBusy`. Section 22.2 covers live runs.
 
 ### 12.1 Service API (`service.py`)
 
@@ -635,9 +670,12 @@ possible, and docs MUST NOT claim it.
 class HarnessEvent(Record): type: str; run_id: str | None; status: str | None; text: str | None; data: dict[str, Any]
 class SessionBusy(RuntimeError): ...
 class HarnessService:
-    def __init__(self, app: App, *, session_service, artifact_service) -> None
-    def start(self, *, user_id, session_id, goal) -> AsyncIterator[HarnessEvent]
-    def resume(self, *, user_id, session_id) -> AsyncIterator[HarnessEvent]
+    def __init__(self, app: App, *, session_service, artifact_service, authenticator=None, audit=None,
+                 signals=None, index=None) -> None
+    async def identify(self, command, user_id, credential) -> Command        # verify, for a queue
+    def execute(self, user_id, session_id, command, message=None, *, force=False) -> AsyncIterator[HarnessEvent]
+    def start(self, *, user_id, session_id, goal, actor=None) -> AsyncIterator[HarnessEvent]
+    def resume(self, *, user_id, session_id, force=False) -> AsyncIterator[HarnessEvent]
     def approve(self, *, user_id, session_id, action_id, actor) -> AsyncIterator[HarnessEvent]
     def deny(self, *, user_id, session_id, action_id, actor) -> AsyncIterator[HarnessEvent]
     def cancel(self, *, user_id, session_id) -> AsyncIterator[HarnessEvent]
@@ -717,10 +755,13 @@ Synthesizer instruction:
 
 ADK already emits OpenTelemetry spans for models and tools. Add, through the OpenTelemetry API only:
 
-- Spans `helios.run`, `helios.plan`, `helios.milestone`, `helios.gate`, with `helios.run_id`,
-  `helios.milestone_id`, `helios.attempt`, `helios.outcome` and `helios.tokens`.
-- Counters `helios.runs`, `helios.attempts`, `helios.replans`, `helios.tokens`, `helios.denials`; histogram
-  `helios.run.duration`. Labels are role, status and outcome only, never ids.
+- Spans `helios.run`, `helios.plan`, `helios.milestone`, `helios.gate`, `helios.synthesis`, with `helios.run_id`,
+  `helios.milestone_id`, `helios.attempt`, `helios.outcome` and `helios.tokens`. Each step's span is current
+  while its model runs, so ADK's own spans nest under it. A span is never held across a `yield`.
+- Counters `helios.runs`, `attempts`, `replans`, `tokens`, `cost`, `denials`, `harness_faults`, `recoveries`
+  and `gate.criteria`. Histograms `helios.run.duration`, `run.tokens`, `run.cost`, `model.duration` and
+  `approval.wait`. Labels are role, model, status, outcome, kind, result and decision only, never ids.
+- One JSON log line for each commit (`logging.py`), with run, milestone, attempt and tenant. All redacted.
 
 No goal, summary, argument or observation text in spans, metrics or logs. Without an SDK configured,
 everything is a no-op.
@@ -741,7 +782,10 @@ rate, tokens per successful run, and time spent waiting for approval.
 | Gate rejects the output | Retry with feedback, then replan | `max_attempts` |
 | Invalid plan or verdict | Repair with the error text | `max_repairs` |
 | Provider outage | LiteLLM retries, then attempt ERROR or run FAILED | `model_retries` |
-| Process crash | `/resume` from the last commit | `max_attempts` |
+| Process crash | The sweeper or `/resume` continues from the last commit | `max_attempts`, `max_recoveries` |
+| Crash during an approved call | Repeated with the same key if idempotent, else recorded as unknown | |
+| Cancel store unreachable | The run goes on and asks again | |
+| Quota store unreachable | Run FAILED: spending that cannot be counted is not allowed | |
 | Two writers on one session | `SessionBusy` | |
 | Token or time budget used | Run FAILED with the reason | |
 
@@ -836,3 +880,56 @@ arguments do not appear; arguments have a hash. The orchestrator waits for the r
 action that cannot be audited does not run. Each record holds the hash of the one before it.
 `helios audit-verify` finds edits, deletions and reordering. Truncation at the end needs the last hash to be
 stored elsewhere. Runs started outside `HarnessService`, such as by `adk web`, are not audited.
+
+## 22. Durability, cost and scale
+
+### 22.1 Live budget (`budget.py`)
+
+Every model call inside `runtime.metered` is charged to one `RunBudget` as soon as it replies, across all
+parallel attempts, including calls made by guardrails. `run_isolated` makes no call once the budget is used,
+and a worker gets its closing turn. Usage can therefore exceed a limit by at most the calls in flight plus
+one closing turn for each running attempt. Tokens that are not prompt tokens are priced as output.
+
+With a `QuotaStore`, usage moves to a counter for the tenant and UTC day before each step of the loop. Other
+runs of the tenant see it from then on.
+
+### 22.2 Leases (`leases.py`)
+
+Every commit writes `harness:lease` and a heartbeat renews it while a step runs. `approval_required` and
+`run_finished` release it. The lease is advice that stops others from starting. Mutual exclusion is the
+compare-and-swap in the session service: if two processes do drive one run, the first stale commit ends one
+of them.
+
+`HarnessService.execute` MUST check the lease before it stores a command. Storing anything makes the live
+process's next commit fail. A lease left by an ended invocation of the same process does not count.
+
+**Remaining window.** A process that is paused for longer than `lease_ttl_s` during a tool call may still
+have that call in flight when another process takes over. For an idempotent tool both calls carry the same
+key. Any other tool is not repeated. Clocks of replicas must agree to well within `lease_ttl_s`.
+
+### 22.3 Cancel
+
+With `CancelSignals`, `cancel` on a live run writes a request outside the session and yields
+`cancel_requested`. The driving process sees it within `cancel_poll_s`, stops its tasks and finishes the run.
+An approved call already running is allowed to end, within `tool_timeout_s`, so that its result is known.
+Without a live process, `cancel` ends the run directly.
+
+### 22.4 Recovery (`sweeper.py`)
+
+The service keeps an index of runs that hold a lease. `Sweeper` claims expired entries, each by one replica,
+checks the session itself and resumes the run. Paused runs are left alone. After `max_recoveries` automatic
+resumes the run fails, so a run that kills its process cannot do so for ever. Runs started outside
+`HarnessService` are not indexed.
+
+### 22.5 Queue (`executor.py`)
+
+`QueueExecutor` verifies the caller and stores a command with the resolved identity, never the credential.
+`QueueWorker` runs it. Delivery is at least once. The delivery count is a fencing token, and
+`RunState.command_id` shows whether a second delivery of `start` has already begun, in which case it
+resumes. A job for a busy session waits and is tried again, up to 20 times.
+
+### 22.6 Storage (`storage.py`)
+
+Sessions and the shared tables use one database, Postgres or SQLite. Artifacts are in `file://`, `gs://` or
+`s3://`. S3 writes are conditional, so versions are never replaced. `helios cleanup` deletes harness
+artifacts of sessions that have no active run and have not changed for `artifact_retention_days`.

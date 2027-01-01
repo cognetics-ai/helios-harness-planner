@@ -19,7 +19,6 @@ class Verdict:
     action: Literal["allow", "flag", "block"] = "allow"
     reason: str = ""
     text: str | None = None  # output guardrails only: what to release instead
-    tokens: int = 0
 
 
 class InputGuardrail(Protocol):
@@ -81,7 +80,7 @@ class ModelInputGuardrail:
         self._config = config
 
     async def check(self, text: str) -> Verdict:
-        report, tokens = await structured_call(
+        report, _ = await structured_call(
             name="guardrail",
             model=self._router("guardrail", 1),
             instruction=_CLASSIFIER_INSTRUCTION,
@@ -91,8 +90,8 @@ class ModelInputGuardrail:
             max_repairs=self._config.max_repairs,
         )
         if report.allowed:
-            return Verdict(tokens=tokens)
-        return Verdict("block", f"policy category: {report.category}", tokens=tokens)
+            return Verdict()
+        return Verdict("block", f"policy category: {report.category}")
 
 
 # A client that renders a remote image sends a request, so the URL can carry data out.

@@ -5,12 +5,11 @@ from asyncio import timeout
 from collections.abc import Mapping
 
 from google.adk.agents import LlmAgent
-from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.llm_agent import ToolUnion
-from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
 from helios.artifacts import ArtifactStore
+from helios.budget import RunBudget
 from helios.config import HarnessConfig
 from helios.contracts import MemoryEntry, OutcomeStatus, RunState, WorkerOutcome
 from helios.errors import HarnessFault, classify, describe
@@ -46,16 +45,12 @@ async def run_worker(
     store: ArtifactStore,
     router: ModelRouter,
     config: HarnessConfig,
+    budget: RunBudget | None = None,
 ) -> WorkerOutcome:
     guard = AttemptGuard(config)
-    tokens = 0
+    if budget is not None:
+        guard = AttemptGuard(config, run_exhausted=budget.exhausted)
     error: str | None
-
-    def after_model(callback_context: CallbackContext, llm_response: LlmResponse) -> None:
-        nonlocal tokens
-        guard.after_model(callback_context, llm_response)
-        if llm_response.usage_metadata is not None:
-            tokens += llm_response.usage_metadata.total_token_count or 0
 
     try:
         milestone = run.milestones[milestone_id]
@@ -128,7 +123,7 @@ async def run_worker(
             instruction=lambda _context: instruction,
             tools=tools,
             before_model_callback=guard.before_model,
-            after_model_callback=after_model,
+            after_model_callback=guard.after_model,
             generate_content_config=types.GenerateContentConfig(
                 tool_config=types.ToolConfig(
                     function_calling_config=types.FunctionCallingConfig(
@@ -139,7 +134,6 @@ async def run_worker(
         )
         async with timeout(config.milestone_timeout_s):
             result = await run_isolated(agent, brief, max_llm_calls=config.max_iterations + 1)
-        tokens = result.tokens
         error = result.error
     except TimeoutError:
         error = f"milestone attempt timed out after {config.milestone_timeout_s:g} seconds"
@@ -161,7 +155,7 @@ async def run_worker(
     return outcome.model_copy(
         update={
             "turns": guard.turns,
-            "tokens": tokens,
+            "tokens": guard.tokens,
             "summary": redact(outcome.summary, config.redact_results),
             "detail": redact(outcome.detail, config.redact_results),
             "ledger": list(guard.ledger),
