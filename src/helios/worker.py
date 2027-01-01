@@ -13,6 +13,7 @@ from google.genai import types
 from helios.artifacts import ArtifactStore
 from helios.config import HarnessConfig
 from helios.contracts import MemoryEntry, OutcomeStatus, RunState, WorkerOutcome
+from helios.errors import HarnessFault, classify, describe
 from helios.guard import AttemptGuard
 from helios.models import ModelRouter
 from helios.planning import ancestors
@@ -46,6 +47,7 @@ async def run_worker(
 ) -> WorkerOutcome:
     guard = AttemptGuard(config)
     tokens = 0
+    error: str | None
 
     def after_model(callback_context: CallbackContext, llm_response: LlmResponse) -> None:
         nonlocal tokens
@@ -123,7 +125,11 @@ async def run_worker(
     except TimeoutError:
         error = f"milestone attempt timed out after {config.milestone_timeout_s:g} seconds"
     except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+        fault = classify(exc)
+        # An accepted outcome stands even if something breaks while the attempt is torn down.
+        if isinstance(fault, HarnessFault) and guard.outcome is None:
+            raise fault from exc
+        error = describe(exc)
 
     outcome = guard.outcome
     if outcome is None:

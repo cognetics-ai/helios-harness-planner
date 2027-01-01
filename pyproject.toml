@@ -36,7 +36,10 @@ testpaths = ["tests"]
 addopts = "-q --strict-markers"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
-markers = ["live: calls a real model provider; needs API keys; never runs by default"]
+markers = [
+  "live: calls a real model provider; needs API keys; never runs by default",
+  "load: concurrency and soak tests against a real Postgres; never runs by default",
+]
 
 [tool.ruff]
 line-length = 100

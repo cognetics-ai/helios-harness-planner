@@ -2,10 +2,10 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Mapping, Sequence
 from copy import deepcopy
 from time import monotonic
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 
 from google.adk.agents.base_agent import BaseAgent
@@ -32,6 +32,7 @@ from helios.contracts import (
     RunStatus,
     WorkerOutcome,
 )
+from helios.errors import HarnessFault, RecoverableFault, classify
 from helios.gate import evaluate
 from helios.models import ModelRouter
 from helios.planner import make_plan
@@ -56,7 +57,19 @@ RUN_KEY = "harness:run"
 MEMORY_KEY = "harness:global_memory"
 HISTORY_KEY = "harness:history"
 COMMAND_KEY = "harness:command"
+_T = TypeVar("_T")
 _TIME_BUDGET_EXHAUSTED = "run time budget exhausted"
+
+
+async def _classified(step: Awaitable[_T]) -> _T:
+    """Await one agent step. Whatever escapes it belongs to one of the two fault families."""
+    try:
+        return await step
+    except Exception as exc:
+        fault = classify(exc)
+        if fault is exc:
+            raise
+        raise fault from exc
 
 
 def parse_command(raw: object, text: str) -> Command:
@@ -213,7 +226,7 @@ class Orchestrator(BaseAgent):
             gate = None
             if outcome.status == OutcomeStatus.FINISHED:
                 try:
-                    gate = await self._evaluate_attempt(run, mid, outcome, store, span)
+                    gate = await _classified(self._evaluate_attempt(run, mid, outcome, store, span))
                 except RoleFailed as exc:
                     status = OutcomeStatus.ERROR.value
                     outcome = outcome.model_copy(
@@ -362,7 +375,9 @@ class Orchestrator(BaseAgent):
 
                 if run.status == RunStatus.PLANNING:
                     async with asyncio.timeout(time_remaining()):
-                        draft, tokens = await self._plan(run, memory, history, run_span)
+                        draft, tokens = await _classified(
+                            self._plan(run, memory, history, run_span)
+                        )
                     run.tokens += tokens
                     if reason := budget_failure():
                         run = fail(run, reason)
@@ -378,8 +393,10 @@ class Orchestrator(BaseAgent):
                 if run.status == RunStatus.SYNTHESIZING:
                     try:
                         async with asyncio.timeout(time_remaining()):
-                            answer, tokens = await synthesize(
-                                run, memory, store=store, router=self.router, config=self.config
+                            answer, tokens = await _classified(
+                                synthesize(
+                                    run, memory, store=store, router=self.router, config=self.config
+                                )
                             )
                     except RoleFailed as exc:
                         self.telemetry.record_tokens("synthesizer", exc.tokens)
@@ -453,6 +470,11 @@ class Orchestrator(BaseAgent):
         except RoleFailed as exc:
             run.tokens += exc.tokens
             run = fail(run, str(exc))
+        except RecoverableFault as exc:
+            run = fail(run, str(exc))
+        except HarnessFault as exc:
+            self.telemetry.record_harness_fault()
+            run = fail(run, f"harness fault: {exc}")
         except TimeoutError:
             run = fail(run, _TIME_BUDGET_EXHAUSTED)
         finally:

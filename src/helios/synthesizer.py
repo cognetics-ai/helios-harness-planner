@@ -7,6 +7,7 @@ from google.adk.agents import LlmAgent
 from helios.artifacts import ArtifactStore
 from helios.config import HarnessConfig
 from helios.contracts import MemoryEntry, MilestoneStatus, RunState
+from helios.errors import RecoverableFault, describe
 from helios.models import ModelRouter
 from helios.rendering import block
 from helios.runtime import run_isolated
@@ -54,28 +55,27 @@ async def synthesize(
                         "cut": len(content) > limit,
                     }
                 )
+    except (OSError, ValueError, RecoverableFault) as exc:
+        raise RoleFailed(f"synthesizer: {describe(exc)}", tokens=0) from exc
 
-        message = "\n\n".join(
-            [
-                block("goal", run.goal),
-                block(
-                    "memory",
-                    [
-                        {"milestone_id": mid, "title": entry.title, "summary": entry.summary}
-                        for mid, entry in verified.items()
-                    ],
-                ),
-                block("artifacts", artifacts),
-            ]
-        )
-        agent = LlmAgent(
-            name="synthesizer",
-            model=router("synthesizer", 1),
-            instruction=lambda _ctx: SYNTHESIZER_INSTRUCTION,
-        )
-    except Exception as exc:
-        raise RoleFailed(f"synthesizer: {type(exc).__name__}: {exc}", tokens=0) from exc
-
+    message = "\n\n".join(
+        [
+            block("goal", run.goal),
+            block(
+                "memory",
+                [
+                    {"milestone_id": mid, "title": entry.title, "summary": entry.summary}
+                    for mid, entry in verified.items()
+                ],
+            ),
+            block("artifacts", artifacts),
+        ]
+    )
+    agent = LlmAgent(
+        name="synthesizer",
+        model=router("synthesizer", 1),
+        instruction=lambda _ctx: SYNTHESIZER_INSTRUCTION,
+    )
     result = await run_isolated(agent, message, max_llm_calls=1)
     if result.error is not None:
         raise RoleFailed(f"synthesizer: {result.error}", tokens=result.tokens)

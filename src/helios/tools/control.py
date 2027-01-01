@@ -1,15 +1,40 @@
 """Worker exits and access to the artifacts available during an attempt."""
 
 from collections.abc import Awaitable, Callable, Mapping
+from functools import wraps
 
 from google.adk.tools.tool_context import ToolContext
 
 from helios.artifacts import ArtifactStore
 from helios.contracts import ArtifactRef, MilestoneSpec, OutcomeStatus, WorkerOutcome
+from helios.errors import RecoverableFault
 from helios.guard import AttemptGuard
 
 _ToolResult = dict[str, object]
 _ControlTool = Callable[..., Awaitable[_ToolResult]]
+
+
+def _typed(**expected: type) -> Callable[[_ControlTool], _ControlTool]:
+    """Turn wrong argument types into an observation. They are the model's mistake, not ours."""
+
+    def decorate(tool: _ControlTool) -> _ControlTool:
+        @wraps(tool)
+        async def checked(**kwargs: object) -> _ToolResult:
+            errors = [
+                f"{name} must be a {kind.__name__}"
+                for name, kind in expected.items()
+                if not isinstance(kwargs.get(name), kind)
+            ]
+            artifacts = kwargs.get("artifacts")
+            if isinstance(artifacts, list) and not all(isinstance(x, str) for x in artifacts):
+                errors.append("artifacts must contain only names")
+            if errors:
+                return {"status": "rejected", "errors": errors}
+            return await tool(**kwargs)
+
+        return checked
+
+    return decorate
 
 
 def control_tools(
@@ -34,6 +59,7 @@ def control_tools(
             }
         return None
 
+    @_typed(summary=str, artifacts=list)
     async def finish_task(
         summary: str, artifacts: list[str], tool_context: ToolContext
     ) -> _ToolResult:
@@ -73,6 +99,7 @@ def control_tools(
         tool_context.actions.skip_summarization = True
         return {"status": "accepted"}
 
+    @_typed(reason=str)
     async def report_blocked(reason: str, tool_context: ToolContext) -> _ToolResult:
         """End the attempt when the milestone cannot be completed as written.
 
@@ -88,6 +115,7 @@ def control_tools(
         tool_context.actions.skip_summarization = True
         return {"status": "accepted"}
 
+    @_typed(name=str, content=str)
     async def write_artifact(name: str, content: str) -> _ToolResult:
         """Save a text deliverable under one of this milestone's expected artifact names.
 
@@ -107,6 +135,7 @@ def control_tools(
             written[name] = ref
         return {"status": "ok", "name": name}
 
+    @_typed(name=str, offset=int)
     async def read_artifact(name: str, offset: int) -> _ToolResult:
         """Read a page from a written deliverable, ancestor input, or spilled observation.
 
@@ -129,7 +158,7 @@ def control_tools(
 
         try:
             content = await store.get(ref)
-        except (FileNotFoundError, ValueError):
+        except (FileNotFoundError, ValueError, RecoverableFault):
             return {"status": "error", "error": f"artifact {name!r} is missing or unreadable"}
 
         end = offset + page_chars

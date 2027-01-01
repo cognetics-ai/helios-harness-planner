@@ -19,6 +19,7 @@ from helios.contracts import (
     VerifierReport,
     WorkerOutcome,
 )
+from helios.errors import RecoverableFault, describe
 from helios.models import ModelRouter
 from helios.rendering import block
 from helios.structured import RoleFailed, structured_call
@@ -141,9 +142,8 @@ async def evaluate(
             artifacts.append(
                 {"name": name, "content": content[:limit], "cut": len(content) > limit}
             )
-        model = router("verifier", 1)
-    except Exception as exc:
-        raise RoleFailed(f"verifier: {type(exc).__name__}: {exc}", tokens=0) from exc
+    except (OSError, ValueError, RecoverableFault) as exc:
+        raise RoleFailed(f"verifier: {describe(exc)}", tokens=0) from exc
 
     message = "\n\n".join(
         [
@@ -156,7 +156,7 @@ async def evaluate(
     )
     report, tokens = await structured_call(
         name="verifier",
-        model=model,
+        model=router("verifier", 1),
         instruction=VERIFIER_INSTRUCTION,
         schema=VerifierReport,
         message=message,
