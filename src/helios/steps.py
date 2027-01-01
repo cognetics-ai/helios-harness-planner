@@ -269,7 +269,12 @@ class Steps:
         ):
             try:
                 gate = await evaluate(
-                    milestone.spec, outcome, store=store, router=self.router, config=self.config
+                    milestone.spec,
+                    outcome,
+                    store=store,
+                    router=self.router,
+                    config=self.config,
+                    approved=milestone.carryover,
                 )
             except RoleFailed as exc:
                 span.tokens = exc.tokens

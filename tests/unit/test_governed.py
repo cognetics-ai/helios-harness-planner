@@ -65,6 +65,7 @@ async def test_happy_path_labels_untrusted_data(store: ArtifactStore, untrusted:
     data = {"value": "draft", "key": action_id("r1", "m1", "read_report", {"query": "draft"})}
     assert reply == {
         "status": "ok",
+        "call_id": "call1",
         "untrusted": untrusted,
         "data": f"<untrusted>\n{json.dumps(data)}\n</untrusted>" if untrusted else data,
     }
@@ -124,6 +125,7 @@ async def test_write_needs_approval_only_when_tainted(store: ArtifactStore) -> N
 
     assert await _invoke(write, value="clean") == {
         "status": "ok",
+        "call_id": "call1",
         "untrusted": False,
         "data": "clean",
     }
@@ -221,7 +223,14 @@ async def test_ledger_records_every_call_without_content(store: ArtifactStore) -
     ]
     for record in guard.ledger:
         assert record.duration_ms >= 0
-        assert set(record.model_dump()) == {"tool", "args_sha256", "status", "duration_ms"}
+        assert set(record.model_dump()) == {
+            "tool",
+            "args_sha256",
+            "status",
+            "duration_ms",
+            "call_id",
+            "args_summary",
+        }
 
 
 def test_declaration_matches_the_function(store: ArtifactStore) -> None:
@@ -238,3 +247,20 @@ def test_declaration_matches_the_function(store: ArtifactStore) -> None:
     assert tool.name == "read_report"
     assert declaration is not None
     assert declaration == FunctionTool(read_report)._get_declaration()
+
+
+async def test_calls_can_be_cited_without_leaking(store: ArtifactStore) -> None:
+    async def read_report(query: str) -> str:
+        """Read a report."""
+        return query
+
+    config = HarnessConfig()
+    guard = AttemptGuard(config)
+    read = _tool(ToolSpec(read_report, Effect.READ), guard, store, config)
+    first = await _invoke(read, query="password=hunter2secret")
+    second = await _invoke(read, query="x" * 1000)
+    assert [first["call_id"], second["call_id"]] == ["call1", "call2"]
+    assert [record.call_id for record in guard.ledger] == ["call1", "call2"]
+    assert "hunter2secret" not in guard.ledger[0].args_summary
+    assert "query" in guard.ledger[0].args_summary
+    assert len(guard.ledger[1].args_summary) < 320

@@ -24,6 +24,7 @@ _IMPORT_ROWS = (
     ("errors",),
     ("config",),
     ("contracts",),
+    ("schemas",),
     ("planning",),
     ("transitions",),
     ("leases",),

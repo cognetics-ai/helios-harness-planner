@@ -15,10 +15,13 @@ from helios.artifacts import ArtifactStore
 from helios.config import HarnessConfig
 from helios.contracts import OutcomeStatus, PendingAction, ToolCallRecord, WorkerOutcome
 from helios.guard import AttemptGuard
+from helios.redaction import redact
 from helios.rendering import untrusted as wrap_untrusted
 from helios.tools.egress import check_arguments
 from helios.tools.execution import action_id, args_sha256, execute
 from helios.tools.registry import Effect, ToolSpec, tool_version
+
+_ARGS_CHARS = 300
 
 
 def fit(text: str, limit: int) -> str:
@@ -69,6 +72,12 @@ def describe_tool(spec: ToolSpec) -> str:
     return "\n\n".join(parts)
 
 
+def summarize_arguments(args: dict[str, Any]) -> str:
+    """Describe a call for the verifier: short, and without secrets."""
+    text = redact(json.dumps(args, ensure_ascii=False, sort_keys=True))
+    return text if len(text) <= _ARGS_CHARS else f"{text[:_ARGS_CHARS]}..."
+
+
 class GovernedTool(BaseTool):
     def __init__(
         self,
@@ -115,9 +124,11 @@ class GovernedTool(BaseTool):
             self._guard.admit(self.name, "invalid")
             return {"status": "error", "error": "the arguments are not valid JSON"}
         record = ToolCallRecord(tool=self.name, args_sha256=digest, status="error", duration_ms=0)
+        record.args_summary = summarize_arguments(args)
         try:
             denial = self._guard.admit(self.name, digest) or check_arguments(self._spec, args)
             call_number = self._guard.tool_calls
+            record.call_id = f"call{call_number}"
             if denial is not None:
                 record.status = "denied"
                 return {"status": "denied", "error": denial}
@@ -169,12 +180,13 @@ class GovernedTool(BaseTool):
                 )
                 return name
 
-            return await render_observation(
+            observation = await render_observation(
                 result["data"],
                 untrusted=self._spec.untrusted_output,
                 limit=self._config.max_observation_chars,
                 spill=spill,
             )
+            return {**observation, "call_id": record.call_id}
         finally:
             record.duration_ms = int((monotonic() - started) * 1000)
             self._guard.ledger.append(record)

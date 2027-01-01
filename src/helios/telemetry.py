@@ -38,6 +38,7 @@ class Telemetry:
         self._faults = meter.create_counter("helios.harness_faults")
         self._criteria = meter.create_counter("helios.gate.criteria")
         self._recoveries = meter.create_counter("helios.recoveries")
+        self._disputes = meter.create_counter("helios.gate.disputes")
         self._intake = meter.create_counter("helios.intake")
         self._reviews = meter.create_counter("helios.plan.reviews")
         self._duration = meter.create_histogram("helios.run.duration", unit="s")
@@ -125,6 +126,8 @@ class Telemetry:
         self._approval_wait.record(seconds, {"decision": decision})
 
     def record_gate(self, criteria: list[Criterion], gate: GateDecision) -> None:
+        if gate.disputed:
+            self._disputes.add(len(gate.disputed))
         kinds = {criterion.id: criterion.kind for criterion in criteria}
         for item in gate.judgements:
             self._criteria.add(
