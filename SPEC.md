@@ -71,6 +71,7 @@ Imports may only point **down** this list. A module MUST NOT import one that app
 
 | Module (`src/helios/`) | Responsibility | May import `google.adk`? |
 |---|---|---|
+| `errors.py` | `HarnessFault`, `RecoverableFault`, `classify` | no |
 | `config.py` | `HarnessConfig` | no |
 | `contracts.py` | All Pydantic models and enums | no |
 | `planning.py` | Plan validation, DAG queries | no |
@@ -714,6 +715,18 @@ rate, tokens per successful run, and time spent waiting for approval.
 | Process crash | `/resume` from the last commit | `max_attempts` |
 | Two writers on one session | `SessionBusy` | |
 | Token or time budget used | Run FAILED with the reason | |
+
+### 17.1 Fault families (`errors.py`)
+
+| Family | Meaning | Response |
+|---|---|---|
+| `HarnessFault` | A bug, a configuration error or a broken invariant | The run fails at once with `harness fault: ...`, and `helios.harness_faults` counts it. Never retried. |
+| `RecoverableFault` | A model, provider, storage or tool failure. `RoleFailed` is one. | Retried within the bounds above |
+
+`classify` decides for other exceptions. Out of a model call, everything is recoverable except an evident
+bug (`TypeError`, `AttributeError`, `AssertionError` and similar). Anywhere else, only `OSError` (which
+includes timeouts and connection errors) and named ADK errors are. An unknown exception is a bug until
+someone classifies it. Wrong argument *types* from a model are an observation, not a fault.
 
 ## 18. Testing
 

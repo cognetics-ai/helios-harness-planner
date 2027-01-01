@@ -7,13 +7,14 @@ from google.adk.agents import LlmAgent
 from google.adk.models import BaseLlm
 from pydantic import BaseModel, ValidationError
 
+from helios.errors import RecoverableFault
 from helios.rendering import block
 from helios.runtime import run_isolated
 
 T = TypeVar("T", bound=BaseModel)
 
 
-class RoleFailed(RuntimeError):
+class RoleFailed(RecoverableFault):
     def __init__(self, message: str, *, tokens: int) -> None:
         self.tokens = tokens
         super().__init__(message)

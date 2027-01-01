@@ -14,13 +14,15 @@ class Telemetry:
         tracer_provider: trace.TracerProvider | None = None,
         meter_provider: metrics.MeterProvider | None = None,
     ) -> None:
-        self._tracer = (tracer_provider or trace.NoOpTracerProvider()).get_tracer("helios")
-        meter = (meter_provider or metrics.NoOpMeterProvider()).get_meter("helios")
+        # Without an explicit provider, use the process-wide one. It is a no-op until an SDK is set.
+        self._tracer = trace.get_tracer("helios", tracer_provider=tracer_provider)
+        meter = metrics.get_meter("helios", meter_provider=meter_provider)
         self._runs = meter.create_counter("helios.runs")
         self._attempts = meter.create_counter("helios.attempts")
         self._replans = meter.create_counter("helios.replans")
         self._tokens = meter.create_counter("helios.tokens")
         self._denials = meter.create_counter("helios.denials")
+        self._faults = meter.create_counter("helios.harness_faults")
         self._duration = meter.create_histogram("helios.run.duration", unit="s")
 
     def start_span(
@@ -51,6 +53,9 @@ class Telemetry:
 
     def record_attempt(self, outcome: str) -> None:
         self._attempts.add(1, {"outcome": outcome})
+
+    def record_harness_fault(self) -> None:
+        self._faults.add(1)
 
     def record_replan(self) -> None:
         self._replans.add(1)

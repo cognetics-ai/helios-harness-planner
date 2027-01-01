@@ -6,7 +6,8 @@ from enum import StrEnum, auto
 from inspect import getdoc, iscoroutinefunction
 from typing import Any
 
-_RESERVED_NAMES = frozenset({"finish_task", "read_artifact"})
+# Every control tool. A domain tool with one of these names would shadow a harness exit.
+_RESERVED_NAMES = frozenset({"finish_task", "report_blocked", "write_artifact", "read_artifact"})
 
 
 class Effect(StrEnum):

@@ -4,10 +4,15 @@ from contextlib import aclosing
 from dataclasses import dataclass
 
 from google.adk.agents import LlmAgent, RunConfig
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.apps import App
+from google.adk.models.llm_request import LlmRequest
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+
+from helios.errors import HarnessFault, classify, describe
 
 
 @dataclass(frozen=True)
@@ -18,12 +23,21 @@ class IsolatedResult:
 
 
 async def run_isolated(agent: LlmAgent, message: str, *, max_llm_calls: int) -> IsolatedResult:
+    """Run the agent once. Return recoverable errors as data and raise ``HarnessFault`` for bugs."""
     app_name = "helios_isolated"
     user_id = "isolated"
     final_text = ""
     tokens = 0
     error: str | None = None
+    provider_error: Exception | None = None
 
+    def remember(
+        callback_context: CallbackContext, llm_request: LlmRequest, error: Exception
+    ) -> None:
+        nonlocal provider_error
+        provider_error = error
+
+    agent.on_model_error_callback = remember
     try:
         service = InMemorySessionService()
         app = App(name=app_name, root_agent=agent)
@@ -41,6 +55,9 @@ async def run_isolated(agent: LlmAgent, message: str, *, max_llm_calls: int) -> 
                         if event.usage_metadata is not None:
                             tokens += event.usage_metadata.total_token_count or 0
                         if event.error_code:
+                            # ADK reports a model exception as an event before raising it.
+                            if provider_error is not None:
+                                raise provider_error
                             error = event.error_code
                             if event.error_message:
                                 error = f"{error}: {event.error_message}"
@@ -58,6 +75,11 @@ async def run_isolated(agent: LlmAgent, message: str, *, max_llm_calls: int) -> 
                     app_name=app_name, user_id=user_id, session_id=session.id
                 )
     except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
+        fault = classify(
+            exc, from_provider=exc is provider_error, known=(LlmCallsLimitExceededError,)
+        )
+        if isinstance(fault, HarnessFault):
+            raise fault from exc
+        error = describe(exc)
 
     return IsolatedResult(text=final_text, tokens=tokens, error=error)

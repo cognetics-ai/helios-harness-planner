@@ -6,7 +6,9 @@ or Claude Code one task at a time, and a script decides when each task is done.
 The harness combines a **Planner** (outer loop, a DAG of milestones), a **ReAct worker** (inner loop, one
 milestone, hard budgets) and a **State Gate** (checks results before the plan advances).
 
-**This repository contains the plan, not the finished harness.** `src/helios` is empty until you run the build.
+**The harness is implemented in `src/helios`.** `SPEC.md` is its contract, and
+[`docs/PRODUCTION_PLAN.md`](docs/PRODUCTION_PLAN.md) records the production hardening built on top of it.
+The build kit that produced it (`TASKS.md`, `prompts/`, `scripts/`) is kept so that you can rerun or extend it.
 
 | File | Purpose |
 |---|---|
